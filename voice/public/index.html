@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" />
-  <meta name="theme-color" content="#E7E3DA" />
+  <meta name="theme-color" content="#E6E2D9" />
   <title>PC Control · Live Voice</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
@@ -18,7 +18,7 @@
       </div>
       <div class="login-body">
         <h1>Enter Access PIN</h1>
-        <p class="login-sub">Live voice bridge for your Windows PC. Use the PIN printed in your terminal.</p>
+        <p class="login-sub">Live voice agent for your Windows PC. Enter the PIN printed in your terminal.</p>
         <form id="loginForm" autocomplete="off">
           <input
             id="pinInput"
@@ -36,17 +36,19 @@
     </div>
   </div>
 
-  <!-- Main Hardware Deck -->
-  <div id="appScreen" class="deck-wrap hidden">
-    <div class="deck">
-      <!-- Row 1: Instrument Header -->
-      <header class="cell span4 deck-hdr">
+  <!-- Full-Height Chatbot / Agent Shell -->
+  <div id="appScreen" class="chat-shell hidden">
+    <!-- Sticky Top Instrument Deck -->
+    <div class="top-deck">
+      <header class="hdr">
         <div class="hdr-left">
-          <span class="led" id="statusLed" aria-hidden="true"></span>
+          <span class="led" aria-hidden="true"></span>
           <span class="brand">PC Control</span>
-          <span class="brand-sub">Audio Bridge</span>
+          <span id="statusBadge" class="status-tag">READY</span>
         </div>
+
         <div class="hdr-right">
+          <button id="clearTranscriptBtn" class="key-btn mini" type="button" title="New conversation">NEW</button>
           <button id="themeBtn" class="key-btn icon-only" type="button" title="Toggle light/dark theme" aria-label="Toggle theme">
             <svg id="themeIcon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
               <path d="M15.8 12.6A6.5 6.5 0 0 1 7.4 4.2a6.5 6.5 0 1 0 8.4 8.4Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
@@ -74,31 +76,8 @@
         </div>
       </header>
 
-      <!-- Missing API key banner -->
-      <div id="keyBanner" class="cell span4 banner hidden" role="status">
-        <strong>API KEY MISSING</strong> — Add <code>GEMINI_API_KEY</code> to <code>voice/.env</code> and restart <code>node server.js</code>.
-      </div>
-
-      <!-- Row 2: 4-Cell Telemetry Grid -->
-      <div class="cell telemetry">
-        <div class="lbl">01 / STATUS</div>
-        <div id="statusBadge" class="val status-val">READY</div>
-      </div>
-      <div class="cell telemetry">
-        <div class="lbl">02 / SESSION</div>
-        <div id="sessionTimer" class="val">00:00.0</div>
-      </div>
-      <div class="cell telemetry" id="usageTokensCell" title="Live session token count">
-        <div class="lbl">03 / TOKENS</div>
-        <div id="usageTokens" class="val">0</div>
-      </div>
-      <div class="cell telemetry last-col" id="usageCostCell" title="Estimated paid-tier cost">
-        <div class="lbl">04 / EST COST</div>
-        <div id="usageCost" class="val">$0.00</div>
-      </div>
-
-      <!-- Row 3: Hardware Mic / Mute / Stop Controls (Top) -->
-      <div class="cell span4 top-ctrl-cell">
+      <!-- Top Mic / Mute / Stop + Live Signal & Telemetry Strip -->
+      <div class="ctrl-strip">
         <div class="hw-controls">
           <button id="muteBtn" class="hw-round" type="button" disabled aria-label="Mute microphone" title="Mute">
             <svg id="muteIcon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -124,90 +103,88 @@
             <span>STOP</span>
           </button>
         </div>
-      </div>
 
-      <!-- Row 4: Recessed OLED LED Meter Bay -->
-      <div class="cell span4 oled-cell">
-        <div class="oled-box">
-          <div class="oled-top">
-            <span id="stateText">TAP MIC TO BEGIN · 16 KHZ PCM / 40 MS</span>
+        <div class="oled-mini">
+          <div class="oled-meta">
+            <span id="stateText">TAP MIC TO START</span>
             <span id="metaModel">G4-LIVE · EN-IN</span>
           </div>
           <div id="ledGrid" class="led-grid" aria-hidden="true"></div>
-        </div>
-      </div>
-
-      <!-- Live Caption Strip -->
-      <div class="cell span4 caption-cell">
-        <div id="liveCaption" class="live-caption is-idle">Ready when you are. Press the orange mic button and speak naturally.</div>
-      </div>
-
-      <!-- Hardware Confirmation Strip -->
-      <section id="confirmCard" class="cell span4 confirm-strip hidden" role="dialog" aria-labelledby="confirmTool">
-        <div class="confirm-top">
-          <span class="confirm-tag">APPROVAL REQUIRED</span>
-          <code id="confirmTool" class="confirm-tool"></code>
-        </div>
-        <p id="confirmReason" class="confirm-reason"></p>
-        <pre id="confirmArgs" class="confirm-args"></pre>
-        <div class="confirm-btns">
-          <button id="denyBtn" class="key-btn" type="button">DENY</button>
-          <button id="allowBtn" class="key-btn signal" type="button">ALLOW ONCE</button>
-        </div>
-      </section>
-
-      <!-- Row 4: Split Workspace (Transcript | Actions / Screen) -->
-      <div class="cell span2 pane-cell">
-        <div class="pane-hdr">
-          <span class="lbl">TRANSCRIPT</span>
-          <button id="clearTranscriptBtn" class="mini-link" type="button">CLEAR</button>
-        </div>
-        <div id="transcriptScroll" class="pane-scroll">
-          <div id="transcriptEmpty" class="empty-msg">Your spoken conversation will appear here.</div>
-          <div id="transcriptLog" class="transcript-list"></div>
-        </div>
-      </div>
-
-      <div class="cell span2 pane-cell right-pane">
-        <div class="pane-hdr">
-          <div class="mini-tabs" role="tablist" aria-label="Right panel view">
-            <button class="mtab active" type="button" role="tab" aria-selected="true" data-tab="actions">
-              ACTIONS <span id="toolCountLabel" class="mtab-cnt"></span>
-            </button>
-            <button class="mtab" type="button" role="tab" aria-selected="false" data-tab="screen">
-              SCREEN <span id="screenDot" class="screen-dot hidden"></span>
-            </button>
-          </div>
-        </div>
-
-        <div id="tabActions" class="pane-scroll tab-pane active" role="tabpanel">
-          <div id="toolEmpty" class="empty-msg">PC tool calls and timings will log here.</div>
-          <div id="toolLog" class="tool-list"></div>
-        </div>
-
-        <div id="tabScreen" class="pane-scroll tab-pane" role="tabpanel">
-          <div id="screenEmpty" class="empty-msg">No screenshot captured yet.</div>
-          <div id="previewWrap" class="preview-wrap hidden">
-            <div class="preview-bar">
-              <span>LATEST CAPTURE</span>
-              <div>
-                <button id="expandPreviewBtn" class="mini-link" type="button">EXPAND</button>
-                <button id="hidePreviewBtn" class="mini-link" type="button">HIDE</button>
-              </div>
-            </div>
-            <img id="previewImg" alt="Latest PC screen capture" />
+          <div class="telemetry-row">
+            <span>TIME <strong id="sessionTimer">00:00.0</strong></span>
+            <span id="usageTokensCell" title="Session tokens">TOK <strong id="usageTokens">0</strong></span>
+            <span id="usageCostCell" title="Estimated paid-tier cost">EST <strong id="usageCost">$0.00</strong></span>
+            <span class="tools-stat">TOOLS <strong id="toolCountLabel">30</strong></span>
           </div>
         </div>
       </div>
 
-      <!-- Row 5: Quiet Text Command Bar -->
-      <footer class="cell span4 ctrl-cell">
-        <form id="textForm" class="cmd-form">
-          <input id="textInput" type="text" placeholder="Type a command instead…" autocomplete="off" />
-          <button type="submit" class="key-btn solid">SEND</button>
-        </form>
-      </footer>
+      <div id="keyBanner" class="banner hidden" role="status">
+        <strong>API KEY MISSING</strong> — Add <code>GEMINI_API_KEY</code> to <code>voice/.env</code> and restart <code>node server.js</code>.
+      </div>
     </div>
+
+    <!-- Scrollable Chatbot / Agent Timeline -->
+    <main id="chatScroll" class="chat-scroll">
+      <div class="chat-inner">
+        <!-- Empty / Welcome State -->
+        <section id="welcomeState" class="welcome">
+          <div class="welcome-eyebrow">LIVE VOICE AGENT</div>
+          <h2>Talk or type to control your PC.</h2>
+          <p class="welcome-sub">
+            Actions, screenshots, and approvals appear right in this thread as Gemini works.
+          </p>
+          <div class="quick-grid">
+            <button type="button" class="quick-chip" data-prompt="What windows are open on my PC right now?">
+              <strong>Open windows</strong>
+              <span>See what's currently running</span>
+            </button>
+            <button type="button" class="quick-chip" data-prompt="Take a screenshot and tell me what's on my screen.">
+              <strong>Look at my screen</strong>
+              <span>Capture &amp; describe live desktop</span>
+            </button>
+            <button type="button" class="quick-chip" data-prompt="Check my CPU, RAM, and top running processes.">
+              <strong>System health</strong>
+              <span>RAM, CPU &amp; heavy apps</span>
+            </button>
+            <button type="button" class="quick-chip" data-prompt="Open Telegram.">
+              <strong>Open Telegram</strong>
+              <span>Focus or launch desktop app</span>
+            </button>
+          </div>
+        </section>
+
+        <!-- Live Chat Stream (messages, inline tool pills, screenshots, approvals) -->
+        <div id="chatStream" class="chat-stream"></div>
+
+        <!-- Inline Approval Card (appended into flow visually pinned at end) -->
+        <section id="confirmCard" class="confirm-card hidden" role="dialog" aria-labelledby="confirmTool">
+          <div class="confirm-top">
+            <span class="confirm-tag">APPROVAL REQUIRED</span>
+            <code id="confirmTool" class="confirm-tool"></code>
+          </div>
+          <p id="confirmReason" class="confirm-reason"></p>
+          <pre id="confirmArgs" class="confirm-args"></pre>
+          <div class="confirm-btns">
+            <button id="denyBtn" class="key-btn" type="button">DENY</button>
+            <button id="allowBtn" class="key-btn signal" type="button">ALLOW ONCE</button>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Sticky Bottom Composer -->
+    <footer class="composer-wrap">
+      <form id="textForm" class="composer">
+        <input id="textInput" type="text" placeholder="Message PC Control or press the mic above…" autocomplete="off" />
+        <button type="submit" class="key-btn solid send-key" aria-label="Send message">
+          <span>SEND</span>
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M10 15V5m0 0L5.5 9.5M10 5l4.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+      </form>
+    </footer>
   </div>
 
   <!-- Screenshot Lightbox -->

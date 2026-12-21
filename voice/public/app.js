@@ -6,53 +6,41 @@ const els = {
   loginError: document.getElementById('loginError'),
   appScreen: document.getElementById('appScreen'),
   statusBadge: document.getElementById('statusBadge'),
-  sessionTimer: document.getElementById('sessionTimer'),
-  usageTokens: document.getElementById('usageTokens'),
-  usageTokensCell: document.getElementById('usageTokensCell'),
-  usageCost: document.getElementById('usageCost'),
-  usageCostCell: document.getElementById('usageCostCell'),
+  clearTranscriptBtn: document.getElementById('clearTranscriptBtn'),
   themeBtn: document.getElementById('themeBtn'),
   themeIcon: document.getElementById('themeIcon'),
   voiceSelect: document.getElementById('voiceSelect'),
   logoutBtn: document.getElementById('logoutBtn'),
-  keyBanner: document.getElementById('keyBanner'),
-  stateText: document.getElementById('stateText'),
-  metaModel: document.getElementById('metaModel'),
-  ledGrid: document.getElementById('ledGrid'),
-  liveCaption: document.getElementById('liveCaption'),
-  confirmCard: document.getElementById('confirmCard'),
-  confirmTool: document.getElementById('confirmTool'),
-  confirmReason: document.getElementById('confirmReason'),
-  confirmArgs: document.getElementById('confirmArgs'),
-  allowBtn: document.getElementById('allowBtn'),
-  denyBtn: document.getElementById('denyBtn'),
-  transcriptScroll: document.getElementById('transcriptScroll'),
-  transcriptEmpty: document.getElementById('transcriptEmpty'),
-  transcriptLog: document.getElementById('transcriptLog'),
-  clearTranscriptBtn: document.getElementById('clearTranscriptBtn'),
-  tabButtons: Array.from(document.querySelectorAll('.mtab')),
-  tabActions: document.getElementById('tabActions'),
-  tabScreen: document.getElementById('tabScreen'),
-  screenDot: document.getElementById('screenDot'),
-  toolEmpty: document.getElementById('toolEmpty'),
-  toolLog: document.getElementById('toolLog'),
-  toolCountLabel: document.getElementById('toolCountLabel'),
-  screenEmpty: document.getElementById('screenEmpty'),
-  previewWrap: document.getElementById('previewWrap'),
-  previewImg: document.getElementById('previewImg'),
-  expandPreviewBtn: document.getElementById('expandPreviewBtn'),
-  hidePreviewBtn: document.getElementById('hidePreviewBtn'),
-  lightbox: document.getElementById('lightbox'),
-  lightboxImg: document.getElementById('lightboxImg'),
-  closeLightboxBtn: document.getElementById('closeLightboxBtn'),
-  textForm: document.getElementById('textForm'),
-  textInput: document.getElementById('textInput'),
   muteBtn: document.getElementById('muteBtn'),
   muteIcon: document.getElementById('muteIcon'),
   muteLabel: document.getElementById('muteLabel'),
   orbBtn: document.getElementById('orbBtn'),
   micKeyIcon: document.getElementById('micKeyIcon'),
   stopBtn: document.getElementById('stopBtn'),
+  stateText: document.getElementById('stateText'),
+  metaModel: document.getElementById('metaModel'),
+  ledGrid: document.getElementById('ledGrid'),
+  sessionTimer: document.getElementById('sessionTimer'),
+  usageTokens: document.getElementById('usageTokens'),
+  usageTokensCell: document.getElementById('usageTokensCell'),
+  usageCost: document.getElementById('usageCost'),
+  usageCostCell: document.getElementById('usageCostCell'),
+  toolCountLabel: document.getElementById('toolCountLabel'),
+  keyBanner: document.getElementById('keyBanner'),
+  chatScroll: document.getElementById('chatScroll'),
+  welcomeState: document.getElementById('welcomeState'),
+  chatStream: document.getElementById('chatStream'),
+  confirmCard: document.getElementById('confirmCard'),
+  confirmTool: document.getElementById('confirmTool'),
+  confirmReason: document.getElementById('confirmReason'),
+  confirmArgs: document.getElementById('confirmArgs'),
+  allowBtn: document.getElementById('allowBtn'),
+  denyBtn: document.getElementById('denyBtn'),
+  textForm: document.getElementById('textForm'),
+  textInput: document.getElementById('textInput'),
+  lightbox: document.getElementById('lightbox'),
+  lightboxImg: document.getElementById('lightboxImg'),
+  closeLightboxBtn: document.getElementById('closeLightboxBtn'),
 };
 
 const MIC_SVG = `
@@ -75,7 +63,7 @@ function applyTheme(theme) {
   const dark = theme === 'dark';
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
   const metaTheme = document.querySelector('meta[name="theme-color"]');
-  if (metaTheme) metaTheme.setAttribute('content', dark ? '#000000' : '#E7E3DA');
+  if (metaTheme) metaTheme.setAttribute('content', dark ? '#000000' : '#E6E2D9');
   if (els.themeIcon) els.themeIcon.innerHTML = dark ? SUN_SVG : MOON_SVG;
   if (els.themeBtn) els.themeBtn.title = dark ? 'Switch to light theme' : 'Switch to dark theme';
   try { localStorage.setItem('gpc_voice_theme', dark ? 'dark' : 'light'); } catch {}
@@ -84,17 +72,13 @@ function applyTheme(theme) {
 let savedTheme = 'light';
 try { savedTheme = localStorage.getItem('gpc_voice_theme') || 'light'; } catch {}
 applyTheme(savedTheme);
+els.themeBtn.addEventListener('click', () => {
+  applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+});
 
-if (els.themeBtn) {
-  els.themeBtn.addEventListener('click', () => {
-    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-    applyTheme(next);
-  });
-}
-
-// Build 24-column x 8-row LED meter matrix
+// Compact 24 x 5 segmented LED meter
 const LED_COLS = 24;
-const LED_ROWS = 8;
+const LED_ROWS = 5;
 const ledCols = [];
 const colHeights = new Array(LED_COLS).fill(0);
 for (let c = 0; c < LED_COLS; c++) {
@@ -115,14 +99,11 @@ let liveActive = false;
 let currentState = 'idle';
 let muted = false;
 let currentConfirmId = null;
-let activeTab = 'actions';
 let currentRms = 0;
 
-// Timer state
 let timerStart = 0;
 let timerInterval = null;
 
-// Audio capture & playback state
 let captureCtx = null;
 let captureStream = null;
 let captureWorklet = null;
@@ -130,29 +111,20 @@ let playbackCtx = null;
 let nextPlayTime = 0;
 let activeSources = [];
 
-// Live transcript accumulator
+// Chat stream trackers
 let lastTranscriptRole = null;
-let lastTranscriptEl = null;
+let lastBubbleEl = null;
+let runningToolPills = new Map(); // toolName -> array of pill elements waiting for completion
 
-function setActiveTab(name) {
-  activeTab = name;
-  for (const btn of els.tabButtons) {
-    const isMatch = btn.dataset.tab === name;
-    btn.classList.toggle('active', isMatch);
-    btn.setAttribute('aria-selected', String(isMatch));
-  }
-  els.tabActions.classList.toggle('active', name === 'actions');
-  els.tabScreen.classList.toggle('active', name === 'screen');
-  if (name === 'screen') {
-    els.screenDot.classList.add('hidden');
-  }
+function scrollToBottom() {
+  els.chatScroll.scrollTop = els.chatScroll.scrollHeight;
 }
 
-for (const btn of els.tabButtons) {
-  btn.addEventListener('click', () => setActiveTab(btn.dataset.tab));
+function hideWelcome() {
+  els.welcomeState.classList.add('hidden');
 }
 
-// Smooth LED meter loop driven by real mic RMS + state
+// LED animation loop
 let animPhase = 0;
 setInterval(() => {
   animPhase += 0.35;
@@ -162,27 +134,24 @@ setInterval(() => {
     if (currentState === 'listening' && !muted) {
       const energy = Math.min(1, currentRms * 4.5);
       const wave = 0.25 + 0.75 * Math.abs(Math.sin(animPhase * 1.1 + c * 0.42));
-      const baseFloor = 0.14;
-      target = Math.round((baseFloor + energy * wave * 1.15) * (0.45 + 0.55 * env) * LED_ROWS);
+      target = Math.round((0.15 + energy * wave * 1.15) * (0.45 + 0.55 * env) * LED_ROWS);
     } else if (currentState === 'acting') {
       const sweep = Math.abs(Math.sin(animPhase * 0.75 + c * 0.35));
-      target = Math.round((0.18 + sweep * 0.72) * (0.4 + 0.6 * env) * LED_ROWS);
+      target = Math.round((0.2 + sweep * 0.75) * (0.4 + 0.6 * env) * LED_ROWS);
     } else if (currentState === 'connecting') {
-      const scan = Math.abs((animPhase * 2) % LED_COLS - c) < 2.2 ? 5 : 1;
-      target = scan;
+      target = Math.abs(((animPhase * 2) % LED_COLS) - c) < 2.2 ? 4 : 1;
     } else if (currentState === 'confirming') {
-      target = (Math.floor(animPhase) % 2 === 0 && c % 2 === 0) ? 5 : 2;
+      target = (Math.floor(animPhase) % 2 === 0 && c % 2 === 0) ? 4 : 1;
     } else {
       target = (c % 4 === 0) ? 1 : 0;
     }
     target = Math.max(0, Math.min(LED_ROWS, target));
-    // Snappy attack, smooth decay
     colHeights[c] = target > colHeights[c] ? target : Math.max(target, colHeights[c] - 1);
     const h = colHeights[c];
     const segs = ledCols[c];
     for (let r = 0; r < LED_ROWS; r++) {
-      segs[r].classList.toggle('on', r < h && r < LED_ROWS - 2);
-      segs[r].classList.toggle('hot', r < h && r >= LED_ROWS - 2);
+      segs[r].classList.toggle('on', r < h && r < LED_ROWS - 1);
+      segs[r].classList.toggle('hot', r < h && r === LED_ROWS - 1);
     }
   }
   currentRms *= 0.82;
@@ -212,11 +181,11 @@ function setVisualState(state, detail = '') {
   document.body.dataset.state = state;
 
   const map = {
-    idle: ['READY', 'TAP MIC TO BEGIN · 16 KHZ PCM / 40 MS'],
-    connecting: ['CONNECTING', 'OPENING GEMINI LIVE WEBSOCKET…'],
-    listening: [muted ? 'MUTED' : 'LISTENING', muted ? 'MIC MUTED · TAP MUTE TO RESUME' : 'LISTENING · INTERRUPT ANYTIME'],
-    acting: ['WORKING', detail ? `RUNNING ${String(detail).toUpperCase()}…` : 'EXECUTING PC ACTION…'],
-    confirming: ['CONFIRM', `APPROVAL REQUIRED · ${String(detail || 'ACTION').toUpperCase()}`],
+    idle: ['READY', 'TAP MIC TO START'],
+    connecting: ['CONNECTING', 'OPENING LIVE SESSION…'],
+    listening: [muted ? 'MUTED' : 'LISTENING', muted ? 'MIC MUTED' : 'LISTENING · INTERRUPT ANYTIME'],
+    acting: ['WORKING', detail ? `RUNNING ${String(detail).toUpperCase()}` : 'EXECUTING ACTION…'],
+    confirming: ['CONFIRM', `APPROVAL · ${String(detail || 'ACTION').toUpperCase()}`],
   };
   const [badge, msg] = map[state] || map.idle;
   els.statusBadge.textContent = badge;
@@ -254,70 +223,133 @@ function updateUsage(u) {
   els.usageCostCell.title = detail;
 }
 
-function updateLiveCaption(text, isIdle = false) {
-  const clean = String(text || '').trim();
-  if (!clean) {
-    els.liveCaption.textContent = 'Ready when you are. Press the orange mic button and speak naturally.';
-    els.liveCaption.classList.add('is-idle');
-    return;
-  }
-  const snippet = clean.length > 160 ? `…${clean.slice(-160)}` : clean;
-  els.liveCaption.textContent = snippet;
-  els.liveCaption.classList.toggle('is-idle', isIdle);
-}
-
 function appendTranscript(role, text, forceNew = false) {
   if (!text) return;
-  els.transcriptEmpty.classList.add('hidden');
-  if (!forceNew && lastTranscriptRole === role && lastTranscriptEl) {
-    lastTranscriptEl.textContent += text;
+  hideWelcome();
+  if (!forceNew && lastTranscriptRole === role && lastBubbleEl) {
+    lastBubbleEl.textContent += text;
   } else {
-    const div = document.createElement('div');
-    div.className = `msg ${role}`;
-    div.textContent = text;
-    els.transcriptLog.appendChild(div);
+    const row = document.createElement('div');
+    row.className = `chat-row ${role}`;
+
+    const label = document.createElement('div');
+    label.className = 'chat-role';
+    label.textContent = role === 'user' ? 'YOU' : 'PC CONTROL';
+
+    const bubble = document.createElement('div');
+    bubble.className = `bubble ${role}`;
+    bubble.textContent = text;
+
+    row.append(label, bubble);
+    els.chatStream.appendChild(row);
     lastTranscriptRole = role;
-    lastTranscriptEl = div;
+    lastBubbleEl = bubble;
   }
-  updateLiveCaption(lastTranscriptEl.textContent, false);
-  els.transcriptScroll.scrollTop = els.transcriptScroll.scrollHeight;
+  scrollToBottom();
+}
+
+function breakTranscriptChain() {
+  lastTranscriptRole = null;
+  lastBubbleEl = null;
 }
 
 function appendToolEvent(ev) {
-  els.toolEmpty.classList.add('hidden');
-  const item = document.createElement('div');
-  item.className = 'tool-item';
+  hideWelcome();
+  breakTranscriptChain();
 
-  const top = document.createElement('div');
-  top.className = 'tool-top';
+  // Update existing running pill for this tool if present.
+  if (ev.status !== 'running') {
+    const queue = runningToolPills.get(ev.tool);
+    if (queue && queue.length > 0) {
+      const existing = queue.shift();
+      const dot = existing.querySelector('.tool-dot');
+      const meta = existing.querySelector('.tool-pill-meta');
+      const body = existing.querySelector('.tool-pill-body');
+      dot.className = `tool-dot ${ev.status}`;
+      const statusLabel = ev.status === 'done' ? 'OK' : ev.status.toUpperCase();
+      meta.textContent = ev.durationMs != null ? `${ev.durationMs}ms · ${statusLabel}` : statusLabel;
+      if (ev.summary) body.textContent = ev.summary;
+      scrollToBottom();
+      return;
+    }
+  }
+
+  const pill = document.createElement('div');
+  pill.className = 'tool-pill';
+
+  const head = document.createElement('button');
+  head.type = 'button';
+  head.className = 'tool-pill-head';
+
+  const dot = document.createElement('span');
+  dot.className = `tool-dot ${ev.status}`;
 
   const name = document.createElement('span');
-  name.className = 'tool-name';
+  name.className = 'tool-pill-name';
   name.textContent = ev.tool;
 
-  const status = document.createElement('span');
-  status.className = `tool-status ${ev.status}`;
-  status.textContent = ev.durationMs != null ? `${ev.durationMs}ms ${ev.status === 'done' ? 'OK' : ev.status}` : ev.status;
-
-  top.append(name, status);
-  item.appendChild(top);
-
-  if (ev.summary) {
-    const sum = document.createElement('div');
-    sum.className = 'tool-sum';
-    sum.textContent = ev.summary;
-    item.appendChild(sum);
+  const meta = document.createElement('span');
+  meta.className = 'tool-pill-meta';
+  if (ev.status === 'running') {
+    meta.textContent = 'RUNNING…';
+  } else {
+    const statusLabel = ev.status === 'done' ? 'OK' : ev.status.toUpperCase();
+    meta.textContent = ev.durationMs != null ? `${ev.durationMs}ms · ${statusLabel}` : statusLabel;
   }
-  els.toolLog.prepend(item);
+
+  const body = document.createElement('div');
+  body.className = 'tool-pill-body';
+  body.textContent = ev.summary || ev.args || 'No additional output.';
+
+  head.append(dot, name, meta);
+  head.addEventListener('click', () => pill.classList.toggle('open'));
+
+  pill.append(head, body);
+  els.chatStream.appendChild(pill);
+
+  if (ev.status === 'running') {
+    const q = runningToolPills.get(ev.tool) || [];
+    q.push(pill);
+    runningToolPills.set(ev.tool, q);
+  }
+
+  scrollToBottom();
+}
+
+function appendScreenCard(mimeType, data) {
+  hideWelcome();
+  breakTranscriptChain();
+
+  const src = `data:${mimeType};base64,${data}`;
+  const card = document.createElement('div');
+  card.className = 'shot-card';
+
+  const meta = document.createElement('div');
+  meta.className = 'shot-meta';
+  meta.innerHTML = '<span>SCREEN CAPTURE</span><span>CLICK TO EXPAND</span>';
+
+  const img = document.createElement('img');
+  img.src = src;
+  img.alt = 'PC screen capture';
+  img.addEventListener('click', () => {
+    els.lightboxImg.src = src;
+    els.lightbox.classList.remove('hidden');
+  });
+
+  card.append(meta, img);
+  els.chatStream.appendChild(card);
+  scrollToBottom();
 }
 
 function showConfirm(msg) {
+  hideWelcome();
   currentConfirmId = msg.id;
   els.confirmTool.textContent = msg.tool;
   els.confirmReason.textContent = msg.reason || 'Allow this action on your PC?';
   els.confirmArgs.textContent = msg.argsPretty || '';
   els.confirmCard.classList.remove('hidden');
   setVisualState('confirming', msg.tool);
+  scrollToBottom();
 }
 
 function hideConfirm() {
@@ -486,17 +518,9 @@ function connectWebSocket() {
       case 'tool_event':
         appendToolEvent(msg);
         break;
-      case 'screen_preview': {
-        const src = `data:${msg.mimeType};base64,${msg.data}`;
-        els.previewImg.src = src;
-        els.lightboxImg.src = src;
-        els.screenEmpty.classList.add('hidden');
-        els.previewWrap.classList.remove('hidden');
-        if (activeTab !== 'screen') {
-          els.screenDot.classList.remove('hidden');
-        }
+      case 'screen_preview':
+        appendScreenCard(msg.mimeType, msg.data);
         break;
-      }
       case 'confirm_request':
         showConfirm(msg);
         break;
@@ -553,8 +577,7 @@ function setMutedUI(next) {
 async function startVoice() {
   try {
     setMutedUI(false);
-    lastTranscriptRole = null;
-    lastTranscriptEl = null;
+    breakTranscriptChain();
     els.sessionTimer.textContent = '00:00.0';
     ensurePlaybackCtx();
     setVisualState('connecting');
@@ -578,6 +601,21 @@ function stopVoice() {
   }
   setVisualState('idle');
 }
+
+async function sendTextCommand(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return;
+  hideWelcome();
+  ensurePlaybackCtx();
+  const sock = connectWebSocket();
+  await waitForWsOpen(sock);
+  sock.send(JSON.stringify({ type: 'text', text: clean, voice: els.voiceSelect.value }));
+}
+
+// Quick-action starter chips
+document.querySelectorAll('.quick-chip').forEach((chip) => {
+  chip.addEventListener('click', () => sendTextCommand(chip.dataset.prompt));
+});
 
 els.orbBtn.addEventListener('click', () => {
   if (liveActive) stopVoice();
@@ -608,31 +646,16 @@ els.textForm.addEventListener('submit', async (e) => {
   const text = els.textInput.value.trim();
   if (!text) return;
   els.textInput.value = '';
-  ensurePlaybackCtx();
-  const sock = connectWebSocket();
-  await waitForWsOpen(sock);
-  sock.send(JSON.stringify({ type: 'text', text, voice: els.voiceSelect.value }));
+  await sendTextCommand(text);
 });
 
 els.clearTranscriptBtn.addEventListener('click', () => {
-  els.transcriptLog.innerHTML = '';
-  els.transcriptEmpty.classList.remove('hidden');
-  lastTranscriptRole = null;
-  lastTranscriptEl = null;
-  updateLiveCaption('', true);
+  els.chatStream.innerHTML = '';
+  runningToolPills.clear();
+  breakTranscriptChain();
+  els.welcomeState.classList.remove('hidden');
 });
 
-els.hidePreviewBtn.addEventListener('click', () => {
-  els.previewWrap.classList.add('hidden');
-  els.screenEmpty.classList.remove('hidden');
-});
-
-function openLightbox() {
-  if (!els.previewImg.src) return;
-  els.lightbox.classList.remove('hidden');
-}
-els.previewImg.addEventListener('click', openLightbox);
-els.expandPreviewBtn.addEventListener('click', openLightbox);
 els.closeLightboxBtn.addEventListener('click', () => els.lightbox.classList.add('hidden'));
 els.lightbox.addEventListener('click', (e) => {
   if (e.target === els.lightbox) els.lightbox.classList.add('hidden');
