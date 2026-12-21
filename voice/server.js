@@ -23,6 +23,7 @@ const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number.parseInt(process.env.PORT || '8780', 10);
 const DEFAULT_MODEL = process.env.VOICE_MODEL || 'gemini-2.5-flash-native-audio-preview-12-2025';
 const DEFAULT_VOICE = process.env.VOICE_NAME || 'Aoede';
+const DEFAULT_LANGUAGE = (process.env.VOICE_LANGUAGE || 'en-US').trim();
 const MCP_PROFILE = process.env.MCP_PROFILE || 'full';
 const SESSION_COOKIE = 'gpc_voice_session';
 const CONFIRM_TIMEOUT_MS = 60_000;
@@ -368,6 +369,7 @@ if (CHECK_TOOLS_ONLY) {
 const SYSTEM_INSTRUCTION = `You are a concise, fast, natural voice assistant controlling the user's Windows PC through the attached tools.
 
 Style & voice:
+- ALWAYS listen, think, transcribe, and reply strictly in English (Latin script). Never switch to Hindi, Devanagari, or any other language unless the user explicitly asks you to.
 - Speak naturally and briefly — 1 to 2 short sentences suited for live voice, no markdown, no long lists unless asked.
 - Never claim an action succeeded unless the tool returned success. If something failed, say briefly what happened and the next best option.
 
@@ -820,6 +822,7 @@ wss.on('connection', (ws) => {
         config: {
           responseModalities: [Modality.AUDIO],
           speechConfig: {
+            languageCode: DEFAULT_LANGUAGE,
             voiceConfig: {
               prebuiltVoiceConfig: {
                 voiceName,
@@ -1017,7 +1020,7 @@ server.listen(PORT, HOST, () => {
   console.log('  ──────────────────────────────────────────────────────────');
   console.log(`  Local URL        : http://${HOST}:${PORT}/`);
   console.log(`  Gemini Model     : ${DEFAULT_MODEL}`);
-  console.log(`  Voice            : ${DEFAULT_VOICE}`);
+  console.log(`  Voice            : ${DEFAULT_VOICE} (${DEFAULT_LANGUAGE})`);
   console.log(`  GEMINI_API_KEY   : ${process.env.GEMINI_API_KEY ? 'configured' : 'MISSING (add to voice/.env)'}`);
   console.log(`  Access PIN       : ${ACCESS_PIN}${PIN_GENERATED ? ' (auto-generated; set VOICE_ACCESS_PIN in voice/.env to persist)' : ''}`);
   console.log('  Safety Mode      : Auto for safe actions · Confirm for shell/delete/kill/power');
