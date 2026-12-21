@@ -47,6 +47,11 @@
           <span class="brand-sub">Audio Bridge</span>
         </div>
         <div class="hdr-right">
+          <button id="themeBtn" class="key-btn icon-only" type="button" title="Toggle light/dark theme" aria-label="Toggle theme">
+            <svg id="themeIcon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M15.8 12.6A6.5 6.5 0 0 1 7.4 4.2a6.5 6.5 0 1 0 8.4 8.4Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+            </svg>
+          </button>
           <label class="voice-sel" aria-label="Voice">
             <select id="voiceSelect">
               <option value="Aoede">Aoede</option>
@@ -92,7 +97,36 @@
         <div id="usageCost" class="val">$0.00</div>
       </div>
 
-      <!-- Row 3: Recessed OLED LED Meter Bay -->
+      <!-- Row 3: Hardware Mic / Mute / Stop Controls (Top) -->
+      <div class="cell span4 top-ctrl-cell">
+        <div class="hw-controls">
+          <button id="muteBtn" class="hw-round" type="button" disabled aria-label="Mute microphone" title="Mute">
+            <svg id="muteIcon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="9" y="3.5" width="6" height="10.5" rx="3" stroke="currentColor" stroke-width="2" />
+              <path d="M6 11a6 6 0 0 0 12 0M12 17v3.5M9 20.5h6" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+            <span id="muteLabel">MUTE</span>
+          </button>
+
+          <button id="orbBtn" class="mic-key" type="button" aria-label="Start live voice">
+            <span class="mic-inner">
+              <svg id="micKeyIcon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <rect x="9" y="3.5" width="6" height="10.5" rx="3" stroke="currentColor" stroke-width="2.1" />
+                <path d="M6 11a6 6 0 0 0 12 0M12 17v3.5M8.5 20.5h7" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" />
+              </svg>
+            </span>
+          </button>
+
+          <button id="stopBtn" class="hw-round stop-round" type="button" disabled aria-label="End session" title="Stop">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" />
+            </svg>
+            <span>STOP</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Row 4: Recessed OLED LED Meter Bay -->
       <div class="cell span4 oled-cell">
         <div class="oled-box">
           <div class="oled-top">
@@ -166,38 +200,12 @@
         </div>
       </div>
 
-      <!-- Row 5: Tactile Hardware Control Deck -->
+      <!-- Row 5: Quiet Text Command Bar -->
       <footer class="cell span4 ctrl-cell">
         <form id="textForm" class="cmd-form">
           <input id="textInput" type="text" placeholder="Type a command instead…" autocomplete="off" />
           <button type="submit" class="key-btn solid">SEND</button>
         </form>
-
-        <div class="hw-controls">
-          <button id="muteBtn" class="hw-round" type="button" disabled aria-label="Mute microphone" title="Mute">
-            <svg id="muteIcon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <rect x="9" y="3.5" width="6" height="10.5" rx="3" stroke="currentColor" stroke-width="2" />
-              <path d="M6 11a6 6 0 0 0 12 0M12 17v3.5M9 20.5h6" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-            </svg>
-            <span id="muteLabel">MUTE</span>
-          </button>
-
-          <button id="orbBtn" class="mic-key" type="button" aria-label="Start live voice">
-            <span class="mic-inner">
-              <svg id="micKeyIcon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <rect x="9" y="3.5" width="6" height="10.5" rx="3" stroke="currentColor" stroke-width="2.1" />
-                <path d="M6 11a6 6 0 0 0 12 0M12 17v3.5M8.5 20.5h7" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" />
-              </svg>
-            </span>
-          </button>
-
-          <button id="stopBtn" class="hw-round stop-round" type="button" disabled aria-label="End session" title="Stop">
-            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" />
-            </svg>
-            <span>STOP</span>
-          </button>
-        </div>
       </footer>
     </div>
   </div>

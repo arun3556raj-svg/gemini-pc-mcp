@@ -11,6 +11,8 @@ const els = {
   usageTokensCell: document.getElementById('usageTokensCell'),
   usageCost: document.getElementById('usageCost'),
   usageCostCell: document.getElementById('usageCostCell'),
+  themeBtn: document.getElementById('themeBtn'),
+  themeIcon: document.getElementById('themeIcon'),
   voiceSelect: document.getElementById('voiceSelect'),
   logoutBtn: document.getElementById('logoutBtn'),
   keyBanner: document.getElementById('keyBanner'),
@@ -64,6 +66,31 @@ const MUTE_OFF_SVG = `
   <path d="M4 4l16 16" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
   <path d="M9 9v2a3 3 0 0 0 5.1 2.1M15 9.5V6.5a3 3 0 0 0-5.8-1" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
   <path d="M6 11a6 6 0 0 0 9.6 4.8M12 17v3.5M9 20.5h6" stroke="currentColor" stroke-width="2" stroke-linecap="round" />`;
+const MOON_SVG = `<path d="M15.8 12.6A6.5 6.5 0 0 1 7.4 4.2a6.5 6.5 0 1 0 8.4 8.4Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />`;
+const SUN_SVG = `
+  <circle cx="10" cy="10" r="3.4" stroke="currentColor" stroke-width="1.8" />
+  <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />`;
+
+function applyTheme(theme) {
+  const dark = theme === 'dark';
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) metaTheme.setAttribute('content', dark ? '#000000' : '#E7E3DA');
+  if (els.themeIcon) els.themeIcon.innerHTML = dark ? SUN_SVG : MOON_SVG;
+  if (els.themeBtn) els.themeBtn.title = dark ? 'Switch to light theme' : 'Switch to dark theme';
+  try { localStorage.setItem('gpc_voice_theme', dark ? 'dark' : 'light'); } catch {}
+}
+
+let savedTheme = 'light';
+try { savedTheme = localStorage.getItem('gpc_voice_theme') || 'light'; } catch {}
+applyTheme(savedTheme);
+
+if (els.themeBtn) {
+  els.themeBtn.addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    applyTheme(next);
+  });
+}
 
 // Build 24-column x 8-row LED meter matrix
 const LED_COLS = 24;

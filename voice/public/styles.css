@@ -22,6 +22,68 @@
   --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
 }
 
+/* Dark theme — Nothing / Teenage Engineering Matte OLED Black */
+html[data-theme="dark"] {
+  --chassis: #000000;
+  --paper: #0D0D0D;
+  --surface: #141414;
+  --grid: #292929;
+  --grid-soft: #222222;
+  --oled: #050505;
+  --oled-off: #1C1C1C;
+  --oled-text: #F2F2F2;
+  --ink: #F5F5F5;
+  --ink-soft: #B5B5B5;
+  --muted: #787878;
+  --signal: #FF3B1F;
+  --signal-dark: #D62D14;
+  --ok: #34D399;
+  --warn-bg: #1F1707;
+  --warn-line: #B87B00;
+  --warn-ink: #FCD34D;
+}
+
+html[data-theme="dark"] .deck,
+html[data-theme="dark"] .login-deck {
+  border-color: #3A3A3A;
+  box-shadow: none;
+}
+html[data-theme="dark"] .voice-sel select option {
+  background: #141414;
+  color: #F5F5F5;
+}
+html[data-theme="dark"] .hw-round.stop-round:not(:disabled),
+html[data-theme="dark"] .hw-round.is-muted,
+html[data-theme="dark"] .key-btn.solid {
+  background: #F5F5F5;
+  color: #0D0D0D;
+  border-color: #F5F5F5;
+}
+html[data-theme="dark"] .hw-round.stop-round:hover:not(:disabled) {
+  background: var(--signal);
+  color: #fff;
+  border-color: var(--signal);
+}
+html[data-theme="dark"] body[data-state="listening"] .mic-inner,
+html[data-theme="dark"] body[data-state="acting"] .mic-inner,
+html[data-theme="dark"] body[data-state="confirming"] .mic-inner {
+  background: #F5F5F5;
+  color: #0D0D0D;
+}
+html[data-theme="dark"] .oled-box {
+  border-color: #262626;
+}
+html[data-theme="dark"] .led-col span.on { background: #F5F5F5; }
+html[data-theme="dark"] .mic-key,
+html[data-theme="dark"] .hw-round,
+html[data-theme="dark"] .key-btn {
+  box-shadow: none;
+}
+html[data-theme="dark"] .confirm-args {
+  background: #0B0B0B;
+  color: #F5F5F5;
+}
+
 * { box-sizing: border-box; }
 
 html, body {
@@ -545,14 +607,17 @@ body[data-state="confirming"] .led-col span.on { background: #F5B025; }
   display: block;
 }
 
-/* Tactile Control Deck */
+/* Top Hardware Control Strip */
+.top-ctrl-cell {
+  padding: 16px 16px 14px;
+  background: var(--paper);
+}
+
+/* Bottom Text Command Bar */
 .ctrl-cell {
   border-bottom: none;
-  padding: 14px 16px 18px;
+  padding: 12px 16px 14px;
   background: var(--paper);
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
 }
 .cmd-form {
   display: flex;
