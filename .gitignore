@@ -16,6 +16,8 @@ coverage.html
 config.yaml
 config.local.yaml
 .env
+voice/.env
+voice/node_modules/
 *.jsonl
 state.json
 tokens.dat

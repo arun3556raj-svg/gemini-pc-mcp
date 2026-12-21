@@ -1,0 +1,18 @@
+{
+  "name": "gemini-pc-mcp-voice",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Real-time Gemini Live API voice bridge for gemini-pc-mcp",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "check-tools": "node server.js --check-tools"
+  },
+  "dependencies": {
+    "@google/genai": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "dotenv": "^16.4.7",
+    "express": "^5.1.0",
+    "ws": "^8.18.0"
+  }
+}

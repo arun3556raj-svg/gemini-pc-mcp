@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" />
+  <title>PC Control · Live Voice</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="loginScreen" class="screen login-screen hidden">
+    <div class="login-card">
+      <div class="brand-dot"></div>
+      <h1>PC Control Voice</h1>
+      <p class="muted">Enter your Voice Access PIN from the PC terminal.</p>
+      <form id="loginForm">
+        <input id="pinInput" type="password" inputmode="numeric" autocomplete="off" placeholder="6-digit PIN" required />
+        <button type="submit" class="btn primary wide">Unlock</button>
+      </form>
+      <p id="loginError" class="error-text hidden"></p>
+    </div>
+  </div>
+
+  <div id="appScreen" class="screen app-screen hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-dot small"></span>
+        <span class="title">PC Control</span>
+        <span id="statusBadge" class="badge idle">Ready</span>
+      </div>
+      <div class="topbar-right">
+        <select id="voiceSelect" aria-label="Voice">
+          <option value="Aoede">Aoede</option>
+          <option value="Puck">Puck</option>
+          <option value="Charon">Charon</option>
+          <option value="Kore">Kore</option>
+          <option value="Fenrir">Fenrir</option>
+          <option value="Zephyr">Zephyr</option>
+        </select>
+        <button id="logoutBtn" class="icon-btn" title="Lock session">Lock</button>
+      </div>
+    </header>
+
+    <div id="keyBanner" class="banner hidden">
+      Add <code>GEMINI_API_KEY</code> to <code>voice/.env</code> and restart the voice server to enable Live Voice.
+    </div>
+
+    <main class="stage">
+      <div class="orb-wrap">
+        <div id="orbRing" class="orb-ring"></div>
+        <button id="orbBtn" class="orb idle" aria-label="Start or stop voice">
+          <span id="orbLabel">Tap to talk</span>
+        </button>
+      </div>
+
+      <p id="stateText" class="state-text">Tap the orb to start live voice control</p>
+
+      <div id="confirmCard" class="confirm-card hidden">
+        <div class="confirm-header">
+          <span class="confirm-tag">Approval needed</span>
+          <span id="confirmTool" class="confirm-tool"></span>
+        </div>
+        <p id="confirmReason" class="confirm-reason"></p>
+        <pre id="confirmArgs" class="confirm-args"></pre>
+        <div class="confirm-actions">
+          <button id="denyBtn" class="btn danger">Deny</button>
+          <button id="allowBtn" class="btn success">Allow once</button>
+        </div>
+      </div>
+
+      <div id="previewWrap" class="preview-wrap hidden">
+        <div class="preview-head">
+          <span>Latest screen capture</span>
+          <button id="hidePreviewBtn" class="link-btn">Hide</button>
+        </div>
+        <img id="previewImg" alt="Latest PC screen capture" />
+      </div>
+
+      <section class="panels">
+        <div class="panel">
+          <div class="panel-head">
+            <span>Transcript</span>
+            <button id="clearTranscriptBtn" class="link-btn">Clear</button>
+          </div>
+          <div id="transcriptLog" class="log-list"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <span>PC actions</span>
+            <span id="toolCountLabel" class="muted small"></span>
+          </div>
+          <div id="toolLog" class="log-list"></div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="controls">
+      <form id="textForm" class="text-form">
+        <input id="textInput" type="text" placeholder="Or type a command..." autocomplete="off" />
+        <button type="submit" class="btn subtle">Send</button>
+      </form>
+      <div class="control-row">
+        <button id="muteBtn" class="btn round" disabled>Mute</button>
+        <button id="toggleBtn" class="btn primary wide">Start Live Voice</button>
+        <button id="stopBtn" class="btn danger round" disabled>Stop</button>
+      </div>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

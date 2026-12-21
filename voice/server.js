@@ -1,0 +1,832 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import dotenv from 'dotenv';
+import express from 'express';
+import { WebSocketServer } from 'ws';
+import { GoogleGenAI, Modality } from '@google/genai';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+dotenv.config({ path: path.join(__dirname, '.env') });
+
+const CHECK_TOOLS_ONLY = process.argv.includes('--check-tools');
+const HOST = process.env.HOST || '127.0.0.1';
+const PORT = Number.parseInt(process.env.PORT || '8780', 10);
+const DEFAULT_MODEL = process.env.VOICE_MODEL || 'gemini-2.5-flash-native-audio-preview-12-2025';
+const DEFAULT_VOICE = process.env.VOICE_NAME || 'Aoede';
+const MCP_PROFILE = process.env.MCP_PROFILE || 'full';
+const SESSION_COOKIE = 'gpc_voice_session';
+const CONFIRM_TIMEOUT_MS = 60_000;
+const MAX_TOOL_TEXT_CHARS = 16_000;
+
+const ALLOWED_VOICES = new Set(['Aoede', 'Puck', 'Charon', 'Kore', 'Fenrir', 'Leda', 'Orus', 'Zephyr']);
+
+function resolveMcpCommand() {
+  if (process.env.MCP_COMMAND && fs.existsSync(process.env.MCP_COMMAND)) {
+    return process.env.MCP_COMMAND;
+  }
+  const candidates = [];
+  if (process.env.LOCALAPPDATA) {
+    candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'gemini-pc-mcp', 'gemini-pc-mcp.exe'));
+  }
+  candidates.push(path.join(__dirname, '..', 'bin', 'gemini-pc-mcp.exe'));
+  candidates.push(path.join(__dirname, '..', 'bin', 'gemini-pc-mcp'));
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return process.platform === 'win32' ? 'gemini-pc-mcp.exe' : 'gemini-pc-mcp';
+}
+
+function getOrCreateAccessPin() {
+  const fromEnv = (process.env.VOICE_ACCESS_PIN || '').trim();
+  if (fromEnv) return { pin: fromEnv, generated: false };
+  const pin = String(crypto.randomInt(100000, 1000000));
+  return { pin, generated: true };
+}
+
+const { pin: ACCESS_PIN, generated: PIN_GENERATED } = getOrCreateAccessPin();
+const sessions = new Map(); // token -> expiryMs
+
+function normalizePin(raw) {
+  return String(raw || '').replace(/[\s-]/g, '');
+}
+
+function verifyPin(raw) {
+  const a = Buffer.from(normalizePin(raw), 'utf8');
+  const b = Buffer.from(normalizePin(ACCESS_PIN), 'utf8');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function parseCookies(cookieHeader) {
+  const out = {};
+  if (!cookieHeader) return out;
+  for (const pair of cookieHeader.split(';')) {
+    const idx = pair.indexOf('=');
+    if (idx === -1) continue;
+    const key = pair.slice(0, idx).trim();
+    const val = pair.slice(idx + 1).trim();
+    out[key] = decodeURIComponent(val);
+  }
+  return out;
+}
+
+function createSessionToken() {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const expiresAt = Date.now() + 1000 * 60 * 60 * 24 * 30; // 30 days
+  sessions.set(token, expiresAt);
+  return token;
+}
+
+function isRequestAuthenticated(req) {
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    const raw = authHeader.slice(7).trim();
+    if (verifyPin(raw)) return true;
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  const tok = cookies[SESSION_COOKIE];
+  if (!tok) return false;
+  const exp = sessions.get(tok);
+  if (!exp) return false;
+  if (Date.now() > exp) {
+    sessions.delete(tok);
+    return false;
+  }
+  return true;
+}
+
+function isHttpsRequest(req) {
+  if (req.socket && req.socket.encrypted) return true;
+  const proto = (req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return proto.includes('https');
+}
+
+function sanitizeSchema(node) {
+  if (!node || typeof node !== 'object') {
+    return { type: 'STRING' };
+  }
+
+  // Handle anyOf / oneOf by picking first non-null branch.
+  const union = Array.isArray(node.anyOf) ? node.anyOf : Array.isArray(node.oneOf) ? node.oneOf : null;
+  if (union && union.length > 0) {
+    const nonNull = union.find((branch) => branch && branch.type !== 'null');
+    const hasNull = union.some((branch) => branch && branch.type === 'null');
+    const merged = sanitizeSchema(nonNull || union[0]);
+    if (hasNull) merged.nullable = true;
+    if (node.description && !merged.description) merged.description = String(node.description);
+    return merged;
+  }
+
+  let rawType = node.type;
+  let nullable = Boolean(node.nullable);
+  if (Array.isArray(rawType)) {
+    nullable = nullable || rawType.includes('null');
+    rawType = rawType.find((t) => t !== 'null') || 'string';
+  }
+  if (!rawType) {
+    if (node.properties) rawType = 'object';
+    else if (node.items) rawType = 'array';
+    else if (node.enum) rawType = 'string';
+    else rawType = 'string';
+  }
+
+  const typeMap = {
+    object: 'OBJECT',
+    array: 'ARRAY',
+    string: 'STRING',
+    integer: 'INTEGER',
+    number: 'NUMBER',
+    boolean: 'BOOLEAN',
+  };
+  const mappedType = typeMap[String(rawType).toLowerCase()] || 'STRING';
+
+  const out = { type: mappedType };
+  if (node.description) out.description = String(node.description).slice(0, 512);
+  if (nullable) out.nullable = true;
+
+  if (Array.isArray(node.enum) && node.enum.length > 0 && mappedType === 'STRING') {
+    out.enum = node.enum.map((v) => String(v));
+  }
+
+  if (mappedType === 'ARRAY') {
+    out.items = node.items ? sanitizeSchema(node.items) : { type: 'STRING' };
+  }
+
+  if (mappedType === 'OBJECT') {
+    const props = {};
+    const srcProps = node.properties && typeof node.properties === 'object' ? node.properties : {};
+    for (const [k, v] of Object.entries(srcProps)) {
+      props[k] = sanitizeSchema(v);
+    }
+    out.properties = props;
+    if (Array.isArray(node.required)) {
+      const req = node.required.filter((r) => typeof r === 'string' && Object.hasOwn(props, r));
+      if (req.length > 0) out.required = req;
+    }
+  }
+
+  return out;
+}
+
+const GUARDED_DIRECT_TOOLS = new Set([
+  'shell_exec',
+  'shell_session_start',
+  'shell_session_send',
+  'process_kill',
+  'system_power',
+]);
+
+function checkRequiresConfirmation(toolName, args) {
+  const name = String(toolName || '').toLowerCase();
+  if (GUARDED_DIRECT_TOOLS.has(name)) {
+    return { needed: true, reason: getGuardReason(name, args) };
+  }
+  if (name === 'fs_manage') {
+    const action = String(args?.action || '').toLowerCase();
+    if (!action || action.includes('delete') || action.includes('remove') || action.includes('trash') || action === 'rm') {
+      return { needed: true, reason: 'Delete or remove file/folder' };
+    }
+  }
+  if (name === 'batch' && Array.isArray(args?.calls)) {
+    for (const call of args.calls) {
+      const subName = call?.tool || call?.name;
+      const subArgs = call?.args || call?.arguments || {};
+      const check = checkRequiresConfirmation(subName, subArgs);
+      if (check.needed) {
+        return { needed: true, reason: `Batch includes ${subName}: ${check.reason}` };
+      }
+    }
+  }
+  return { needed: false, reason: '' };
+}
+
+function getGuardReason(name, args) {
+  switch (name) {
+    case 'shell_exec':
+      return 'Run a shell command on your PC';
+    case 'shell_session_start':
+      return 'Open a persistent terminal session';
+    case 'shell_session_send':
+      return 'Send input to an interactive terminal';
+    case 'process_kill':
+      return `Terminate process ${args?.pid ?? args?.name ?? ''}`.trim();
+    case 'system_power':
+      return `System power action: ${args?.action || 'lock/sleep'}`;
+    default:
+      return 'Sensitive PC action';
+  }
+}
+
+function truncate(str, maxLen) {
+  if (typeof str !== 'string') return '';
+  if (str.length <= maxLen) return str;
+  return str.slice(0, maxLen) + `\n...(truncated ${str.length - maxLen} chars)`;
+}
+
+function summarizeArgs(args) {
+  try {
+    return truncate(JSON.stringify(args ?? {}, null, 2), 1200);
+  } catch {
+    return String(args ?? '');
+  }
+}
+
+function formatMcpResultForGemini(result) {
+  const parts = Array.isArray(result?.content) ? result.content : [];
+  const texts = [];
+  const images = [];
+
+  for (const part of parts) {
+    if (part?.type === 'text' && typeof part.text === 'string') {
+      texts.push(part.text);
+    } else if (part?.type === 'image' && typeof part.data === 'string') {
+      images.push({
+        mimeType: part.mimeType || 'image/jpeg',
+        data: part.data,
+      });
+    }
+  }
+
+  let textBody = texts.join('\n').trim();
+  if (!textBody && images.length > 0) {
+    textBody = `Captured ${images.length} image(s) from the PC screen. Inspect the attached image(s) directly.`;
+  }
+  textBody = truncate(textBody || 'ok', MAX_TOOL_TEXT_CHARS);
+
+  return {
+    isError: Boolean(result?.isError),
+    response: result?.isError ? { error: textBody } : { result: textBody },
+    images,
+  };
+}
+
+class McpBridge {
+  constructor() {
+    this.client = null;
+    this.transport = null;
+    this.tools = [];
+    this.functionDeclarations = [];
+    this.command = resolveMcpCommand();
+  }
+
+  async connect() {
+    if (this.client) return;
+    this.transport = new StdioClientTransport({
+      command: this.command,
+      args: ['start', '--transport', 'stdio', '--profile', MCP_PROFILE],
+      stderr: 'pipe',
+    });
+    if (this.transport.stderr) {
+      this.transport.stderr.on('data', (chunk) => {
+        const msg = chunk.toString('utf8').trim();
+        if (msg) console.error(`[mcp] ${msg}`);
+      });
+    }
+    this.client = new Client({
+      name: 'gemini-pc-mcp-voice',
+      version: '0.1.0',
+    });
+    await this.client.connect(this.transport);
+    const listed = await this.client.listTools();
+    this.tools = listed.tools || [];
+    this.functionDeclarations = this.tools.map((t) => ({
+      name: t.name,
+      description: truncate(t.description || t.title || t.name, 1024),
+      parameters: sanitizeSchema(t.inputSchema),
+    }));
+  }
+
+  async callTool(name, args) {
+    if (!this.client) {
+      await this.connect();
+    }
+    return this.client.callTool({
+      name,
+      arguments: args && typeof args === 'object' ? args : {},
+    });
+  }
+
+  async close() {
+    if (this.client) {
+      try {
+        await this.client.close();
+      } catch {}
+    }
+    this.client = null;
+    this.transport = null;
+  }
+}
+
+const mcp = new McpBridge();
+
+if (CHECK_TOOLS_ONLY) {
+  try {
+    await mcp.connect();
+    console.log(`Connected to MCP server: ${mcp.command} (profile=${MCP_PROFILE})`);
+    console.log(`Discovered ${mcp.functionDeclarations.length} tools:`);
+    for (const fn of mcp.functionDeclarations) {
+      const guarded = checkRequiresConfirmation(fn.name, {});
+      const tag = guarded.needed ? ' [CONFIRM]' : ' [AUTO]';
+      const propCount = Object.keys(fn.parameters?.properties || {}).length;
+      console.log(`  - ${fn.name}${tag} (${propCount} params)`);
+    }
+    await mcp.close();
+    process.exit(0);
+  } catch (err) {
+    console.error('Tool check failed:', err);
+    await mcp.close();
+    process.exit(1);
+  }
+}
+
+const SYSTEM_INSTRUCTION = `You are a concise, fast, natural voice assistant controlling the user's Windows PC through the attached tools.
+
+Rules:
+- Speak naturally and briefly — short conversational sentences suitable for voice, no markdown, no long lists unless asked.
+- You can autonomously run safe PC actions right away (checking windows, capturing screenshots, reading/listing/searching files, opening apps, clicking UI elements, typing, clipboard, media/volume, notifications, checking system specs/processes).
+- For sensitive actions (shell commands, deleting files/folders, killing processes, sleep/lock/power), simply call the tool normally — the app automatically asks the user for confirmation before executing. Do not try to bypass confirmation.
+- If the user denies a tool call, acknowledge it briefly and move on or offer a safer alternative.
+- Prefer ui_inspect / ui_click for desktop buttons, and use screen_capture when you need to visually see what's on the screen.
+- After completing an action, give a quick spoken confirmation of what you actually saw or did (never guess results).`;
+
+const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '64kb' }));
+
+// Public login endpoint (PIN-gated with 500ms failure delay)
+app.post('/api/login', async (req, res) => {
+  const provided = req.body?.pin ?? '';
+  if (!verifyPin(provided)) {
+    await new Promise((r) => setTimeout(r, 500));
+    res.status(401).json({ ok: false, error: 'Incorrect PIN' });
+    return;
+  }
+  const token = createSessionToken();
+  const cookieParts = [
+    `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${60 * 60 * 24 * 30}`,
+  ];
+  if (isHttpsRequest(req)) cookieParts.push('Secure');
+  res.setHeader('Set-Cookie', cookieParts.join('; '));
+  res.json({ ok: true });
+});
+
+app.post('/api/logout', (req, res) => {
+  const cookies = parseCookies(req.headers.cookie);
+  const tok = cookies[SESSION_COOKIE];
+  if (tok) sessions.delete(tok);
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+  res.json({ ok: true });
+});
+
+app.get('/api/status', (req, res) => {
+  const authed = isRequestAuthenticated(req);
+  if (!authed) {
+    res.json({
+      authenticated: false,
+      apiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
+    });
+    return;
+  }
+  res.json({
+    authenticated: true,
+    apiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
+    model: DEFAULT_MODEL,
+    voice: DEFAULT_VOICE,
+    voices: Array.from(ALLOWED_VOICES),
+    toolCount: mcp.functionDeclarations.length,
+    profile: MCP_PROFILE,
+  });
+});
+
+app.get('/healthz', (_req, res) => {
+  res.json({ ok: true, tools: mcp.functionDeclarations.length, apiKeyConfigured: Boolean(process.env.GEMINI_API_KEY) });
+});
+
+app.use(express.static(path.join(__dirname, 'public')));
+
+// Express 5 fallback for SPA root
+app.use((req, res, next) => {
+  if (req.method === 'GET' && (req.path === '/' || req.path === '/index.html')) {
+    res.sendFile(path.join(__dirname, 'public', 'index.html'));
+    return;
+  }
+  next();
+});
+
+const server = http.createServer(app);
+const wss = new WebSocketServer({ noServer: true });
+
+server.on('upgrade', (req, socket, head) => {
+  const reqPath = (req.url || '').split('?')[0];
+  if (reqPath !== '/ws') {
+    socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  if (!isRequestAuthenticated(req)) {
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    wss.emit('connection', ws, req);
+  });
+});
+
+function sendJson(ws, payload) {
+  if (ws.readyState === ws.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+wss.on('connection', (ws) => {
+  let liveSession = null;
+  let closed = false;
+  let sessionActive = false;
+  const pendingConfirms = new Map(); // confirmId -> { resolve, timer, tool }
+
+  function clearPendingConfirms(reason = 'Cancelled by user') {
+    for (const [id, entry] of pendingConfirms.entries()) {
+      clearTimeout(entry.timer);
+      entry.resolve(false, reason);
+      pendingConfirms.delete(id);
+    }
+  }
+
+  async function stopLiveSession(notify = true) {
+    sessionActive = false;
+    clearPendingConfirms('Session stopped');
+    const prev = liveSession;
+    liveSession = null;
+    if (prev) {
+      try {
+        prev.close();
+      } catch {}
+    }
+    if (notify) {
+      sendJson(ws, { type: 'state', state: 'idle' });
+    }
+  }
+
+  function requestUserConfirmation(tool, args, reason) {
+    return new Promise((resolve) => {
+      const id = crypto.randomUUID();
+      const timer = setTimeout(() => {
+        pendingConfirms.delete(id);
+        sendJson(ws, { type: 'confirm_resolved', id, allowed: false, reason: 'Timed out after 60s' });
+        resolve({ allowed: false, reason: 'Confirmation timed out after 60 seconds' });
+      }, CONFIRM_TIMEOUT_MS);
+
+      pendingConfirms.set(id, {
+        tool,
+        timer,
+        resolve: (allowed, note) => resolve({ allowed, reason: note }),
+      });
+
+      sendJson(ws, {
+        type: 'confirm_request',
+        id,
+        tool,
+        reason,
+        args: args ?? {},
+        argsPretty: summarizeArgs(args),
+      });
+    });
+  }
+
+  async function handleToolCall(call) {
+    const toolName = call.name;
+    const args = call.args || {};
+    const started = Date.now();
+
+    const guard = checkRequiresConfirmation(toolName, args);
+    if (guard.needed) {
+      sendJson(ws, { type: 'state', state: 'confirming', tool: toolName });
+      const decision = await requestUserConfirmation(toolName, args, guard.reason);
+      if (!decision.allowed) {
+        sendJson(ws, {
+          type: 'tool_event',
+          tool: toolName,
+          status: 'denied',
+          args: summarizeArgs(args),
+          durationMs: Date.now() - started,
+          summary: decision.reason || 'Denied by user',
+        });
+        return {
+          id: call.id,
+          name: toolName,
+          response: { error: decision.reason || 'User denied this action.' },
+        };
+      }
+    }
+
+    if (!sessionActive || closed) {
+      return {
+        id: call.id,
+        name: toolName,
+        response: { error: 'Voice session was stopped.' },
+      };
+    }
+
+    sendJson(ws, { type: 'state', state: 'acting', tool: toolName });
+    sendJson(ws, {
+      type: 'tool_event',
+      tool: toolName,
+      status: 'running',
+      args: summarizeArgs(args),
+    });
+
+    try {
+      const mcpResult = await mcp.callTool(toolName, args);
+      const formatted = formatMcpResultForGemini(mcpResult);
+
+      sendJson(ws, {
+        type: 'tool_event',
+        tool: toolName,
+        status: formatted.isError ? 'error' : 'done',
+        args: summarizeArgs(args),
+        durationMs: Date.now() - started,
+        summary: truncate(formatted.response.result || formatted.response.error || 'ok', 400),
+      });
+
+      // Forward captured screenshots to both the UI preview and Gemini Live vision stream.
+      for (const img of formatted.images) {
+        sendJson(ws, {
+          type: 'screen_preview',
+          mimeType: img.mimeType,
+          data: img.data,
+        });
+        if (liveSession && sessionActive) {
+          try {
+            await liveSession.sendRealtimeInput({
+              media: {
+                mimeType: img.mimeType,
+                data: img.data,
+              },
+            });
+          } catch (imgErr) {
+            console.error('[voice] Failed sending image to Live API:', imgErr?.message || imgErr);
+          }
+        }
+      }
+
+      return {
+        id: call.id,
+        name: toolName,
+        response: formatted.response,
+      };
+    } catch (err) {
+      const msg = err?.message || String(err);
+      sendJson(ws, {
+        type: 'tool_event',
+        tool: toolName,
+        status: 'error',
+        args: summarizeArgs(args),
+        durationMs: Date.now() - started,
+        summary: truncate(msg, 400),
+      });
+      return {
+        id: call.id,
+        name: toolName,
+        response: { error: msg },
+      };
+    }
+  }
+
+  async function startLiveSession(opts = {}) {
+    if (!process.env.GEMINI_API_KEY) {
+      sendJson(ws, {
+        type: 'error',
+        message: 'GEMINI_API_KEY is not set in voice/.env. Add your Google AI Studio key and restart the voice server.',
+      });
+      return;
+    }
+
+    await stopLiveSession(false);
+    sendJson(ws, { type: 'state', state: 'connecting' });
+
+    const voiceName = ALLOWED_VOICES.has(opts.voice) ? opts.voice : DEFAULT_VOICE;
+    const model = DEFAULT_MODEL;
+
+    try {
+      await mcp.connect();
+      const ai = new GoogleGenAI({
+        apiKey: process.env.GEMINI_API_KEY,
+        httpOptions: { apiVersion: 'v1beta' },
+      });
+
+      sessionActive = true;
+      liveSession = await ai.live.connect({
+        model,
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName,
+              },
+            },
+          },
+          systemInstruction: {
+            parts: [{ text: SYSTEM_INSTRUCTION }],
+          },
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          tools: mcp.functionDeclarations.length > 0
+            ? [{ functionDeclarations: mcp.functionDeclarations }]
+            : undefined,
+        },
+        callbacks: {
+          onopen: () => {
+            sendJson(ws, { type: 'state', state: 'listening', model, voice: voiceName, toolCount: mcp.functionDeclarations.length });
+          },
+          onmessage: async (message) => {
+            if (closed || !sessionActive) return;
+
+            const sc = message.serverContent;
+            if (sc) {
+              if (sc.interrupted) {
+                sendJson(ws, { type: 'interrupted' });
+              }
+              if (sc.inputTranscription?.text) {
+                sendJson(ws, { type: 'transcript', role: 'user', text: sc.inputTranscription.text });
+              }
+              if (sc.outputTranscription?.text) {
+                sendJson(ws, { type: 'transcript', role: 'assistant', text: sc.outputTranscription.text });
+              }
+              if (sc.modelTurn?.parts) {
+                for (const part of sc.modelTurn.parts) {
+                  if (part.inlineData?.data && part.inlineData.mimeType?.startsWith('audio/')) {
+                    sendJson(ws, {
+                      type: 'audio',
+                      mimeType: part.inlineData.mimeType,
+                      data: part.inlineData.data,
+                    });
+                  }
+                }
+              }
+              if (sc.turnComplete) {
+                sendJson(ws, { type: 'state', state: 'listening' });
+              }
+            }
+
+            if (message.toolCall?.functionCalls?.length) {
+              const responses = [];
+              for (const call of message.toolCall.functionCalls) {
+                const resp = await handleToolCall(call);
+                responses.push(resp);
+              }
+              if (liveSession && sessionActive) {
+                try {
+                  await liveSession.sendToolResponse({ functionResponses: responses });
+                } catch (err) {
+                  console.error('[voice] sendToolResponse error:', err?.message || err);
+                }
+              }
+            }
+          },
+          onerror: (err) => {
+            console.error('[voice] Live API error:', err?.message || err);
+            sendJson(ws, { type: 'error', message: err?.message || 'Gemini Live connection error' });
+          },
+          onclose: (event) => {
+            if (sessionActive) {
+              const reason = event?.reason ? ` (${event.reason})` : '';
+              console.log(`[voice] Live session closed${reason}`);
+              sessionActive = false;
+              liveSession = null;
+              clearPendingConfirms('Live session closed');
+              sendJson(ws, { type: 'state', state: 'idle', reason: event?.reason || '' });
+            }
+          },
+        },
+      });
+    } catch (err) {
+      sessionActive = false;
+      liveSession = null;
+      console.error('[voice] Failed starting live session:', err);
+      sendJson(ws, { type: 'error', message: err?.message || String(err) });
+      sendJson(ws, { type: 'state', state: 'idle' });
+    }
+  }
+
+  ws.on('message', async (raw, isBinary) => {
+    if (isBinary) {
+      if (liveSession && sessionActive) {
+        try {
+          const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+          await liveSession.sendRealtimeInput({
+            audio: {
+              data: buf.toString('base64'),
+              mimeType: 'audio/pcm;rate=16000',
+            },
+          });
+        } catch {}
+      }
+      return;
+    }
+
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString('utf8'));
+    } catch {
+      return;
+    }
+
+    switch (msg.type) {
+      case 'start':
+        await startLiveSession(msg);
+        break;
+      case 'stop':
+        await stopLiveSession(true);
+        break;
+      case 'text': {
+        const text = String(msg.text || '').trim();
+        if (!text) break;
+        if (!liveSession || !sessionActive) {
+          await startLiveSession({ voice: msg.voice });
+        }
+        if (liveSession && sessionActive) {
+          sendJson(ws, { type: 'transcript', role: 'user', text, final: true });
+          await liveSession.sendClientContent({
+            turns: [{ role: 'user', parts: [{ text }] }],
+            turnComplete: true,
+          });
+        }
+        break;
+      }
+      case 'confirm_response': {
+        const entry = pendingConfirms.get(msg.id);
+        if (entry) {
+          clearTimeout(entry.timer);
+          pendingConfirms.delete(msg.id);
+          const allowed = Boolean(msg.allow);
+          sendJson(ws, { type: 'confirm_resolved', id: msg.id, allowed });
+          entry.resolve(allowed, allowed ? 'Approved by user' : 'Denied by user');
+        }
+        break;
+      }
+      case 'ping':
+        sendJson(ws, { type: 'pong' });
+        break;
+      default:
+        break;
+    }
+  });
+
+  ws.on('close', () => {
+    closed = true;
+    stopLiveSession(false);
+  });
+
+  sendJson(ws, {
+    type: 'ready',
+    apiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
+    model: DEFAULT_MODEL,
+    voice: DEFAULT_VOICE,
+    toolCount: mcp.functionDeclarations.length,
+  });
+});
+
+async function shutdown() {
+  console.log('\nShutting down voice bridge...');
+  wss.clients.forEach((ws) => ws.close());
+  await mcp.close();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+try {
+  await mcp.connect();
+  console.log(`[mcp] Ready: ${mcp.functionDeclarations.length} tools loaded from ${mcp.command} (profile=${MCP_PROFILE})`);
+} catch (err) {
+  console.warn(`[mcp] Warning: initial connect failed (${err.message}). Will retry when voice session starts.`);
+}
+
+server.listen(PORT, HOST, () => {
+  console.log('');
+  console.log('  gemini-pc-mcp Voice Mode is running');
+  console.log('  ──────────────────────────────────────────────────────────');
+  console.log(`  Local URL        : http://${HOST}:${PORT}/`);
+  console.log(`  Gemini Model     : ${DEFAULT_MODEL}`);
+  console.log(`  Voice            : ${DEFAULT_VOICE}`);
+  console.log(`  GEMINI_API_KEY   : ${process.env.GEMINI_API_KEY ? 'configured' : 'MISSING (add to voice/.env)'}`);
+  console.log(`  Access PIN       : ${ACCESS_PIN}${PIN_GENERATED ? ' (auto-generated; set VOICE_ACCESS_PIN in voice/.env to persist)' : ''}`);
+  console.log('  Safety Mode      : Auto for safe actions · Confirm for shell/delete/kill/power');
+  console.log('  ──────────────────────────────────────────────────────────');
+  console.log('');
+});
