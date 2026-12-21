@@ -10,6 +10,7 @@ import { WebSocketServer } from 'ws';
 import { GoogleGenAI, Modality } from '@google/genai';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { WindowsAppResolver, findMatchingOpenWindow } from './app-resolver.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,6 +18,7 @@ const __dirname = path.dirname(__filename);
 dotenv.config({ path: path.join(__dirname, '.env') });
 
 const CHECK_TOOLS_ONLY = process.argv.includes('--check-tools');
+const TEST_RESOLVER_IDX = process.argv.indexOf('--test-resolver');
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number.parseInt(process.env.PORT || '8780', 10);
 const DEFAULT_MODEL = process.env.VOICE_MODEL || 'gemini-2.5-flash-native-audio-preview-12-2025';
@@ -326,6 +328,22 @@ class McpBridge {
 }
 
 const mcp = new McpBridge();
+const appResolver = new WindowsAppResolver();
+
+if (TEST_RESOLVER_IDX !== -1) {
+  const queries = process.argv.slice(TEST_RESOLVER_IDX + 1);
+  if (queries.length === 0) {
+    console.error('Usage: node server.js --test-resolver <app1> <app2> ...');
+    process.exit(1);
+  }
+  const count = await appResolver.refresh(true);
+  console.log(`Indexed ${count} Windows apps/shortcuts.`);
+  for (const q of queries) {
+    const res = await appResolver.resolve(q);
+    console.log(`  "${q}" ->`, JSON.stringify(res));
+  }
+  process.exit(0);
+}
 
 if (CHECK_TOOLS_ONLY) {
   try {
@@ -349,13 +367,24 @@ if (CHECK_TOOLS_ONLY) {
 
 const SYSTEM_INSTRUCTION = `You are a concise, fast, natural voice assistant controlling the user's Windows PC through the attached tools.
 
-Rules:
-- Speak naturally and briefly — short conversational sentences suitable for voice, no markdown, no long lists unless asked.
-- You can autonomously run safe PC actions right away (checking windows, capturing screenshots, reading/listing/searching files, opening apps, clicking UI elements, typing, clipboard, media/volume, notifications, checking system specs/processes).
-- For sensitive actions (shell commands, deleting files/folders, killing processes, sleep/lock/power), simply call the tool normally — the app automatically asks the user for confirmation before executing. Do not try to bypass confirmation.
-- If the user denies a tool call, acknowledge it briefly and move on or offer a safer alternative.
-- Prefer ui_inspect / ui_click for desktop buttons, and use screen_capture when you need to visually see what's on the screen.
-- After completing an action, give a quick spoken confirmation of what you actually saw or did (never guess results).`;
+Style & voice:
+- Speak naturally and briefly — 1 to 2 short sentences suited for live voice, no markdown, no long lists unless asked.
+- Never claim an action succeeded unless the tool returned success. If something failed, say briefly what happened and the next best option.
+
+Workflow pipeline (follow strictly):
+1. Opening or switching to apps:
+   - Call app_launch once with the plain app name (e.g. "Telegram", "Antigravity", "Chrome", "VS Code"). The bridge automatically focuses already-open windows and resolves Start Menu shortcuts, Store/UWP apps, and web fallbacks.
+   - NEVER pass a person's name, chat title, or message subject (like "Laura chat") to app_launch. First open the messaging app itself, then search or click inside it.
+   - If app_launch fails, DO NOT retry with spelling variants ("telegram", "Telegram", "Telegram.exe"). Read the returned suggestions or tell the user the app wasn't found.
+2. Reading & clicking the screen:
+   - Prefer ui_inspect / ui_click with SHORT button/menu/tab keywords (never an entire browser tab title).
+   - If ui_inspect returns an error or falls back to an attached screenshot, inspect the image directly and use mouse_action with coord_space "screenshot" instead of retrying ui_inspect.
+   - Use screen_capture anytime you need visual confirmation of what's on screen.
+3. Multi-step efficiency:
+   - Combine independent read-only checks with batch_read (e.g. window_list + screen_info).
+   - For sensitive actions (shell commands, deleting files/folders, killing processes, sleep/lock/power), call the tool normally — the app automatically asks the user for confirmation. If denied, acknowledge briefly and move on.
+4. Keep replies grounded:
+   - After an action, report in one quick sentence what you actually did or saw.`;
 
 const app = express();
 app.disable('x-powered-by');
@@ -506,6 +535,184 @@ wss.on('connection', (ws) => {
     });
   }
 
+  async function callMcpSafe(name, args) {
+    const rawResult = await mcp.callTool(name, args);
+    return { rawResult, formatted: formatMcpResultForGemini(rawResult) };
+  }
+
+  function parseJsonSafe(str) {
+    try {
+      return JSON.parse(str);
+    } catch {
+      return null;
+    }
+  }
+
+  async function listOpenWindowsQuick() {
+    try {
+      const { formatted } = await callMcpSafe('window_list', { visible_only: true });
+      const parsed = parseJsonSafe(formatted.response.result || '');
+      if (Array.isArray(parsed)) return parsed;
+      if (Array.isArray(parsed?.windows)) return parsed.windows;
+      return [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function forwardImages(images) {
+    for (const img of images || []) {
+      sendJson(ws, {
+        type: 'screen_preview',
+        mimeType: img.mimeType,
+        data: img.data,
+      });
+      if (liveSession && sessionActive) {
+        try {
+          await liveSession.sendRealtimeInput({
+            media: {
+              mimeType: img.mimeType,
+              data: img.data,
+            },
+          });
+        } catch (imgErr) {
+          console.error('[voice] Failed sending image to Live API:', imgErr?.message || imgErr);
+        }
+      }
+    }
+  }
+
+  async function executeWithSmartPipeline(toolName, args) {
+    // 1. Smart app_launch pipeline: focus already-open window -> resolve Start Menu / Store / web fallback -> retry once on miss.
+    if (toolName === 'app_launch' && process.platform === 'win32') {
+      const rawTarget = String(args?.target || '').trim();
+      const hasExtraArgs = Boolean(args?.args || args?.cwd);
+
+      if (rawTarget && !hasExtraArgs && !/^https?:/i.test(rawTarget)) {
+        const openWindows = await listOpenWindowsQuick();
+        const existingWin = findMatchingOpenWindow(openWindows, rawTarget);
+        if (existingWin && existingWin.handle) {
+          const focused = await callMcpSafe('window_manage', {
+            window_handle: existingWin.handle,
+            action: 'focus',
+          });
+          if (!focused.formatted.isError) {
+            return {
+              formatted: {
+                isError: false,
+                response: {
+                  result: `Already open — focused existing window "${existingWin.title}".`,
+                },
+                images: [],
+              },
+              note: `Focused open window: ${existingWin.title}`,
+            };
+          }
+        }
+      }
+
+      // First try smart resolver before ShellExecuteW so Telegram/Antigravity/UWP work on attempt 1.
+      let launchArgs = { ...args };
+      let resolvedInfo = null;
+      if (rawTarget) {
+        resolvedInfo = await appResolver.resolve(rawTarget);
+        if (resolvedInfo?.target) {
+          launchArgs.target = resolvedInfo.target;
+        }
+      }
+
+      let attempt = await callMcpSafe('app_launch', launchArgs);
+
+      // If ShellExecuteW still failed with "file not found" and we didn't use a resolved target, refresh index once and retry.
+      const errText = String(attempt.formatted.response.error || '');
+      if (attempt.formatted.isError && /code 2|cannot find the file/i.test(errText) && rawTarget) {
+        const refreshed = await appResolver.resolve(rawTarget, { forceRefresh: true });
+        if (refreshed?.target && refreshed.target !== launchArgs.target) {
+          resolvedInfo = refreshed;
+          attempt = await callMcpSafe('app_launch', { ...args, target: refreshed.target });
+        } else if (!refreshed?.target) {
+          const hint = refreshed?.suggestions?.length
+            ? ` Closest installed apps: ${refreshed.suggestions.join(', ')}.`
+            : ' No matching installed app was found. Do not retry with spelling variations — if this is a contact or chat name, open the messaging app itself first.';
+          return {
+            formatted: {
+              isError: true,
+              response: { error: `Could not find app "${rawTarget}".${hint}` },
+              images: [],
+            },
+          };
+        }
+      }
+
+      if (!attempt.formatted.isError && resolvedInfo && resolvedInfo.target !== rawTarget) {
+        return {
+          formatted: {
+            isError: false,
+            response: {
+              result: `Launched "${resolvedInfo.matchedName}" via ${resolvedInfo.source} (${resolvedInfo.target}).`,
+            },
+            images: [],
+          },
+          note: `Resolved "${rawTarget}" → ${resolvedInfo.matchedName} (${resolvedInfo.source})`,
+        };
+      }
+
+      return { formatted: attempt.formatted };
+    }
+
+    // 2. Smart ui_inspect auto-recovery: if Windows UIA emits malformed JSON, capture a screenshot automatically.
+    if (toolName === 'ui_inspect') {
+      const attempt = await callMcpSafe(toolName, args);
+      const errText = String(attempt.formatted.response.error || '');
+      if (attempt.formatted.isError && /parse UIA JSON/i.test(errText)) {
+        const capArgs = { max_width: 1280 };
+        if (args?.window_handle) capArgs.window_handle = args.window_handle;
+        const cap = await callMcpSafe('screen_capture', capArgs);
+        if (!cap.formatted.isError && cap.formatted.images.length > 0) {
+          return {
+            formatted: {
+              isError: false,
+              response: {
+                result: 'ui_inspect hit a Windows UIA JSON parsing bug on this window, so I automatically captured a screenshot instead. Inspect the attached image directly and use mouse_action with coord_space "screenshot" to click — do not retry ui_inspect on this window.',
+              },
+              images: cap.formatted.images,
+            },
+            note: 'Auto-fallback: ui_inspect JSON error → screen_capture',
+          };
+        }
+      }
+      return { formatted: attempt.formatted };
+    }
+
+    // 3. Smart window_manage hint: include actual open window titles on mismatch.
+    if (toolName === 'window_manage') {
+      const attempt = await callMcpSafe(toolName, args);
+      const errText = String(attempt.formatted.response.error || '');
+      if (attempt.formatted.isError && /no window found/i.test(errText)) {
+        const openWindows = await listOpenWindowsQuick();
+        const titles = openWindows
+          .map((w) => String(w?.title || '').trim())
+          .filter(Boolean)
+          .slice(0, 12);
+        if (titles.length > 0) {
+          return {
+            formatted: {
+              isError: true,
+              response: {
+                error: `${errText}. Currently open windows: ${titles.join(' | ')}`,
+              },
+              images: [],
+            },
+          };
+        }
+      }
+      return { formatted: attempt.formatted };
+    }
+
+    const attempt = await callMcpSafe(toolName, args);
+    return { formatted: attempt.formatted };
+  }
+
   async function handleToolCall(call) {
     const toolName = call.name;
     const args = call.args || {};
@@ -549,8 +756,7 @@ wss.on('connection', (ws) => {
     });
 
     try {
-      const mcpResult = await mcp.callTool(toolName, args);
-      const formatted = formatMcpResultForGemini(mcpResult);
+      const { formatted, note } = await executeWithSmartPipeline(toolName, args);
 
       sendJson(ws, {
         type: 'tool_event',
@@ -558,29 +764,10 @@ wss.on('connection', (ws) => {
         status: formatted.isError ? 'error' : 'done',
         args: summarizeArgs(args),
         durationMs: Date.now() - started,
-        summary: truncate(formatted.response.result || formatted.response.error || 'ok', 400),
+        summary: truncate(note || formatted.response.result || formatted.response.error || 'ok', 400),
       });
 
-      // Forward captured screenshots to both the UI preview and Gemini Live vision stream.
-      for (const img of formatted.images) {
-        sendJson(ws, {
-          type: 'screen_preview',
-          mimeType: img.mimeType,
-          data: img.data,
-        });
-        if (liveSession && sessionActive) {
-          try {
-            await liveSession.sendRealtimeInput({
-              media: {
-                mimeType: img.mimeType,
-                data: img.data,
-              },
-            });
-          } catch (imgErr) {
-            console.error('[voice] Failed sending image to Live API:', imgErr?.message || imgErr);
-          }
-        }
-      }
+      await forwardImages(formatted.images);
 
       return {
         id: call.id,
@@ -815,6 +1002,13 @@ try {
   console.log(`[mcp] Ready: ${mcp.functionDeclarations.length} tools loaded from ${mcp.command} (profile=${MCP_PROFILE})`);
 } catch (err) {
   console.warn(`[mcp] Warning: initial connect failed (${err.message}). Will retry when voice session starts.`);
+}
+
+// Warm the Windows app index in the background so the very first voice app_launch is instant.
+if (process.platform === 'win32') {
+  appResolver.refresh(true).then((n) => {
+    console.log(`[apps] Indexed ${n} Windows apps/shortcuts for smart app_launch`);
+  }).catch(() => {});
 }
 
 server.listen(PORT, HOST, () => {
