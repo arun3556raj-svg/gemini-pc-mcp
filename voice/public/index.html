@@ -3,108 +3,207 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#05060a" />
   <title>PC Control · Live Voice</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
-<body>
+<body data-state="idle">
+  <!-- Ambient reactive backdrop -->
+  <div class="ambient" aria-hidden="true">
+    <div class="ambient-blob blob-a"></div>
+    <div class="ambient-blob blob-b"></div>
+    <div class="ambient-blob blob-c"></div>
+    <div class="ambient-noise"></div>
+  </div>
+
+  <!-- PIN Unlock Screen -->
   <div id="loginScreen" class="screen login-screen hidden">
-    <div class="login-card">
-      <div class="brand-dot"></div>
-      <h1>PC Control Voice</h1>
-      <p class="muted">Enter your Voice Access PIN from the PC terminal.</p>
-      <form id="loginForm">
-        <input id="pinInput" type="password" inputmode="numeric" autocomplete="off" placeholder="6-digit PIN" required />
+    <div id="loginCard" class="glass login-card">
+      <div class="mini-orb" aria-hidden="true"></div>
+      <h1>PC Control</h1>
+      <p class="subtitle">Live voice access to your desktop.<br />Enter the PIN shown on your PC.</p>
+      <form id="loginForm" autocomplete="off">
+        <div class="pin-field">
+          <input
+            id="pinInput"
+            type="password"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            placeholder="••••••"
+            aria-label="Voice Access PIN"
+            required
+          />
+        </div>
         <button type="submit" class="btn primary wide">Unlock</button>
       </form>
-      <p id="loginError" class="error-text hidden"></p>
+      <p id="loginError" class="error-text hidden" role="alert"></p>
     </div>
   </div>
 
+  <!-- Main Voice App -->
   <div id="appScreen" class="screen app-screen hidden">
     <header class="topbar">
       <div class="topbar-left">
-        <span class="brand-dot small"></span>
-        <span class="title">PC Control</span>
-        <span id="statusBadge" class="badge idle">Ready</span>
+        <div class="brand-mark" aria-hidden="true">
+          <span class="status-dot"></span>
+          <span class="brand-name">PC Control</span>
+        </div>
+        <span id="statusBadge" class="status-pill">Ready</span>
       </div>
+
       <div class="topbar-right">
         <span id="usagePill" class="usage-pill hidden" title="Session token usage and estimated paid-tier cost">0 tok</span>
-        <select id="voiceSelect" aria-label="Voice">
-          <option value="Aoede">Aoede</option>
-          <option value="Puck">Puck</option>
-          <option value="Charon">Charon</option>
-          <option value="Kore">Kore</option>
-          <option value="Fenrir">Fenrir</option>
-          <option value="Zephyr">Zephyr</option>
-        </select>
-        <button id="logoutBtn" class="icon-btn" title="Lock session">Lock</button>
+
+        <label class="voice-picker" aria-label="Voice">
+          <select id="voiceSelect">
+            <option value="Aoede">Aoede</option>
+            <option value="Puck">Puck</option>
+            <option value="Charon">Charon</option>
+            <option value="Kore">Kore</option>
+            <option value="Fenrir">Fenrir</option>
+            <option value="Zephyr">Zephyr</option>
+          </select>
+          <svg class="chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M4.5 6.25L8 9.75l3.5-3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </label>
+
+        <button id="logoutBtn" class="icon-circle" type="button" title="Lock session" aria-label="Lock session">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <rect x="4.5" y="9" width="11" height="7.5" rx="2.5" stroke="currentColor" stroke-width="1.6" />
+            <path d="M7 9V6.5a3 3 0 0 1 6 0V9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+        </button>
       </div>
     </header>
 
-    <div id="keyBanner" class="banner hidden">
-      Add <code>GEMINI_API_KEY</code> to <code>voice/.env</code> and restart the voice server to enable Live Voice.
+    <div id="keyBanner" class="glass banner hidden" role="status">
+      <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+        <circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.6" />
+        <path d="M10 6.5v4M10 13.5h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+      </svg>
+      <span>Add <code>GEMINI_API_KEY</code> to <code>voice/.env</code> and restart the server to start Live Voice.</span>
     </div>
 
     <main class="stage">
-      <div class="orb-wrap">
-        <div id="orbRing" class="orb-ring"></div>
-        <button id="orbBtn" class="orb idle" aria-label="Start or stop voice">
-          <span id="orbLabel">Tap to talk</span>
-        </button>
-      </div>
+      <!-- Hero Voice Orb -->
+      <section class="hero">
+        <div class="orb-stage">
+          <div id="orbHalo" class="orb-halo" aria-hidden="true"></div>
+          <div id="orbRing" class="orb-ring" aria-hidden="true"></div>
+          <button id="orbBtn" class="orb idle" type="button" aria-label="Start or stop live voice">
+            <span class="orb-mesh" aria-hidden="true"></span>
+            <span class="orb-sheen" aria-hidden="true"></span>
+            <span class="orb-core" aria-hidden="true">
+              <svg id="orbMicIcon" viewBox="0 0 24 24" fill="none">
+                <rect x="9" y="3.5" width="6" height="10.5" rx="3" stroke="currentColor" stroke-width="1.8" />
+                <path d="M6 11a6 6 0 0 0 12 0M12 17v3.5M9 20.5h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+              </svg>
+            </span>
+          </button>
+        </div>
 
-      <p id="stateText" class="state-text">Tap the orb to start live voice control</p>
+        <p id="stateText" class="state-text">Tap the orb to begin</p>
+        <p id="liveCaption" class="live-caption hidden" aria-live="polite"></p>
+      </section>
 
-      <div id="confirmCard" class="confirm-card hidden">
-        <div class="confirm-header">
-          <span class="confirm-tag">Approval needed</span>
-          <span id="confirmTool" class="confirm-tool"></span>
+      <!-- Apple-style Confirmation Sheet -->
+      <section id="confirmCard" class="glass confirm-sheet hidden" role="dialog" aria-labelledby="confirmTool">
+        <div class="confirm-head">
+          <span class="confirm-badge">Approval required</span>
+          <code id="confirmTool" class="confirm-tool"></code>
         </div>
         <p id="confirmReason" class="confirm-reason"></p>
         <pre id="confirmArgs" class="confirm-args"></pre>
         <div class="confirm-actions">
-          <button id="denyBtn" class="btn danger">Deny</button>
-          <button id="allowBtn" class="btn success">Allow once</button>
+          <button id="denyBtn" class="btn tonal" type="button">Deny</button>
+          <button id="allowBtn" class="btn approve" type="button">Allow once</button>
         </div>
-      </div>
+      </section>
 
-      <div id="previewWrap" class="preview-wrap hidden">
-        <div class="preview-head">
-          <span>Latest screen capture</span>
-          <button id="hidePreviewBtn" class="link-btn">Hide</button>
+      <!-- Minimal Segmented Drawer -->
+      <section class="glass workspace-sheet">
+        <div class="sheet-bar">
+          <div class="segmented" role="tablist" aria-label="Activity views">
+            <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-tab="transcript">
+              Transcript
+            </button>
+            <button class="seg-btn" type="button" role="tab" aria-selected="false" data-tab="actions">
+              Actions <span id="toolCountLabel" class="seg-count"></span>
+            </button>
+            <button class="seg-btn" type="button" role="tab" aria-selected="false" data-tab="screen">
+              Screen <span id="screenDot" class="tab-dot hidden"></span>
+            </button>
+          </div>
+          <button id="clearTranscriptBtn" class="ghost-btn" type="button">Clear</button>
         </div>
-        <img id="previewImg" alt="Latest PC screen capture" />
-      </div>
 
-      <section class="panels">
-        <div class="panel">
-          <div class="panel-head">
-            <span>Transcript</span>
-            <button id="clearTranscriptBtn" class="link-btn">Clear</button>
-          </div>
-          <div id="transcriptLog" class="log-list"></div>
+        <div id="tabTranscript" class="tab-pane active" role="tabpanel">
+          <div id="transcriptEmpty" class="empty-state">Your live conversation will appear here.</div>
+          <div id="transcriptLog" class="transcript-list"></div>
         </div>
-        <div class="panel">
-          <div class="panel-head">
-            <span>PC actions</span>
-            <span id="toolCountLabel" class="muted small"></span>
+
+        <div id="tabActions" class="tab-pane" role="tabpanel">
+          <div id="toolEmpty" class="empty-state">PC actions and timings will stream here as Gemini runs them.</div>
+          <div id="toolLog" class="tool-list"></div>
+        </div>
+
+        <div id="tabScreen" class="tab-pane" role="tabpanel">
+          <div id="screenEmpty" class="empty-state">No screen capture yet. Ask Gemini what's on your screen.</div>
+          <div id="previewWrap" class="preview-wrap hidden">
+            <div class="preview-meta">
+              <span>Latest screen capture</span>
+              <div class="preview-btns">
+                <button id="expandPreviewBtn" class="ghost-btn" type="button">Expand</button>
+                <button id="hidePreviewBtn" class="ghost-btn" type="button">Hide</button>
+              </div>
+            </div>
+            <img id="previewImg" alt="Latest PC screen capture" />
           </div>
-          <div id="toolLog" class="log-list"></div>
         </div>
       </section>
     </main>
 
-    <footer class="controls">
-      <form id="textForm" class="text-form">
-        <input id="textInput" type="text" placeholder="Or type a command..." autocomplete="off" />
-        <button type="submit" class="btn subtle">Send</button>
-      </form>
-      <div class="control-row">
-        <button id="muteBtn" class="btn round" disabled>Mute</button>
-        <button id="toggleBtn" class="btn primary wide">Start Live Voice</button>
-        <button id="stopBtn" class="btn danger round" disabled>Stop</button>
+    <!-- Floating Bottom Command Dock -->
+    <footer class="dock-wrap">
+      <div class="glass dock">
+        <form id="textForm" class="command-bar">
+          <input id="textInput" type="text" placeholder="Message or command your PC…" autocomplete="off" />
+          <button type="submit" class="send-btn" title="Send" aria-label="Send message">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M10 15.5V4.5m0 0L5.5 9M10 4.5L14.5 9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </form>
+
+        <div class="dock-actions">
+          <button id="muteBtn" class="control-circle" type="button" disabled aria-label="Mute microphone" title="Mute">
+            <svg id="muteIcon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <rect x="7.5" y="2.8" width="5" height="8.7" rx="2.5" stroke="currentColor" stroke-width="1.6" />
+              <path d="M5 9.5a5 5 0 0 0 10 0M10 14.5v2.7M7.5 17.2h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+          </button>
+
+          <button id="toggleBtn" class="btn primary dock-primary" type="button">Start Live Voice</button>
+
+          <button id="stopBtn" class="control-circle danger-soft" type="button" disabled aria-label="End live voice session" title="End">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <rect x="6" y="6" width="8" height="8" rx="2" fill="currentColor" />
+            </svg>
+          </button>
+        </div>
       </div>
     </footer>
+  </div>
+
+  <!-- Screenshot Lightbox -->
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-label="Expanded screen capture">
+    <button id="closeLightboxBtn" class="icon-circle lightbox-close" type="button" aria-label="Close preview">
+      <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+        <path d="M5.5 5.5l9 9M14.5 5.5l-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+      </svg>
+    </button>
+    <img id="lightboxImg" alt="Expanded PC screen capture" />
   </div>
 
   <script type="module" src="./app.js"></script>

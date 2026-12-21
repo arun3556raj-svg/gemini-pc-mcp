@@ -1,5 +1,6 @@
 const els = {
   loginScreen: document.getElementById('loginScreen'),
+  loginCard: document.getElementById('loginCard'),
   loginForm: document.getElementById('loginForm'),
   pinInput: document.getElementById('pinInput'),
   loginError: document.getElementById('loginError'),
@@ -10,33 +11,56 @@ const els = {
   logoutBtn: document.getElementById('logoutBtn'),
   keyBanner: document.getElementById('keyBanner'),
   orbBtn: document.getElementById('orbBtn'),
+  orbHalo: document.getElementById('orbHalo'),
   orbRing: document.getElementById('orbRing'),
-  orbLabel: document.getElementById('orbLabel'),
   stateText: document.getElementById('stateText'),
+  liveCaption: document.getElementById('liveCaption'),
   confirmCard: document.getElementById('confirmCard'),
   confirmTool: document.getElementById('confirmTool'),
   confirmReason: document.getElementById('confirmReason'),
   confirmArgs: document.getElementById('confirmArgs'),
   allowBtn: document.getElementById('allowBtn'),
   denyBtn: document.getElementById('denyBtn'),
-  previewWrap: document.getElementById('previewWrap'),
-  previewImg: document.getElementById('previewImg'),
-  hidePreviewBtn: document.getElementById('hidePreviewBtn'),
+  tabButtons: Array.from(document.querySelectorAll('.seg-btn')),
+  tabTranscript: document.getElementById('tabTranscript'),
+  tabActions: document.getElementById('tabActions'),
+  tabScreen: document.getElementById('tabScreen'),
+  screenDot: document.getElementById('screenDot'),
+  transcriptEmpty: document.getElementById('transcriptEmpty'),
   transcriptLog: document.getElementById('transcriptLog'),
   clearTranscriptBtn: document.getElementById('clearTranscriptBtn'),
+  toolEmpty: document.getElementById('toolEmpty'),
   toolLog: document.getElementById('toolLog'),
   toolCountLabel: document.getElementById('toolCountLabel'),
+  screenEmpty: document.getElementById('screenEmpty'),
+  previewWrap: document.getElementById('previewWrap'),
+  previewImg: document.getElementById('previewImg'),
+  expandPreviewBtn: document.getElementById('expandPreviewBtn'),
+  hidePreviewBtn: document.getElementById('hidePreviewBtn'),
+  lightbox: document.getElementById('lightbox'),
+  lightboxImg: document.getElementById('lightboxImg'),
+  closeLightboxBtn: document.getElementById('closeLightboxBtn'),
   textForm: document.getElementById('textForm'),
   textInput: document.getElementById('textInput'),
   muteBtn: document.getElementById('muteBtn'),
+  muteIcon: document.getElementById('muteIcon'),
   toggleBtn: document.getElementById('toggleBtn'),
   stopBtn: document.getElementById('stopBtn'),
 };
+
+const MIC_SVG = `
+  <rect x="7.5" y="2.8" width="5" height="8.7" rx="2.5" stroke="currentColor" stroke-width="1.6" />
+  <path d="M5 9.5a5 5 0 0 0 10 0M10 14.5v2.7M7.5 17.2h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />`;
+const MIC_OFF_SVG = `
+  <path d="M3.5 3.5l13 13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+  <path d="M7.5 7.5V5.3a2.5 2.5 0 0 1 5 0v4.2M12.5 11.5a2.5 2.5 0 0 1-4.2 1.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+  <path d="M5 9.5a5 5 0 0 0 8.5 3.5M15 9.5a5 5 0 0 1-.4 2M10 14.5v2.7M7.5 17.2h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />`;
 
 let ws = null;
 let liveActive = false;
 let muted = false;
 let currentConfirmId = null;
+let activeTab = 'transcript';
 
 // Audio capture & playback state
 let captureCtx = null;
@@ -50,42 +74,48 @@ let activeSources = [];
 let lastTranscriptRole = null;
 let lastTranscriptEl = null;
 
+function setActiveTab(name) {
+  activeTab = name;
+  for (const btn of els.tabButtons) {
+    const isMatch = btn.dataset.tab === name;
+    btn.classList.toggle('active', isMatch);
+    btn.setAttribute('aria-selected', String(isMatch));
+  }
+  els.tabTranscript.classList.toggle('active', name === 'transcript');
+  els.tabActions.classList.toggle('active', name === 'actions');
+  els.tabScreen.classList.toggle('active', name === 'screen');
+  if (name === 'screen') {
+    els.screenDot.classList.add('hidden');
+  }
+  els.clearTranscriptBtn.classList.toggle('hidden', name !== 'transcript');
+}
+
+for (const btn of els.tabButtons) {
+  btn.addEventListener('click', () => setActiveTab(btn.dataset.tab));
+}
+
 function setVisualState(state, detail = '') {
+  document.body.dataset.state = state;
   els.orbBtn.className = `orb ${state}`;
-  els.statusBadge.className = `badge ${state}`;
+  els.statusBadge.className = `status-pill ${state}`;
+
   const labels = {
-    idle: ['Ready', 'Tap to talk', 'Tap the orb to start live voice control'],
-    connecting: ['Connecting', 'Connecting…', 'Connecting to Gemini Live…'],
-    listening: ['Listening', muted ? 'Muted' : 'Listening', muted ? 'Mic muted — tap Mute to unmute' : 'Speak naturally — interrupt anytime'],
-    acting: ['Running', 'Working…', detail ? `Running ${detail}…` : 'Controlling your PC…'],
-    confirming: ['Confirm', 'Confirm?', `Approval needed for ${detail || 'action'}`],
+    idle: ['Ready', 'Tap the orb to begin'],
+    connecting: ['Connecting', 'Connecting to Gemini Live…'],
+    listening: [muted ? 'Muted' : 'Listening', muted ? 'Microphone muted' : 'Listening — interrupt anytime'],
+    acting: ['Working', detail ? `Running ${detail}` : 'Controlling your PC…'],
+    confirming: ['Confirm', `Approval needed for ${detail || 'this action'}`],
   };
-  const [badge, orb, msg] = labels[state] || labels.idle;
+  const [badge, msg] = labels[state] || labels.idle;
   els.statusBadge.textContent = badge;
-  els.orbLabel.textContent = orb;
   els.stateText.textContent = msg;
 
   const running = state !== 'idle';
   liveActive = running;
-  els.toggleBtn.textContent = running ? 'Voice Active' : 'Start Live Voice';
+  els.toggleBtn.textContent = running ? 'Live Voice Active' : 'Start Live Voice';
   els.toggleBtn.disabled = running;
   els.muteBtn.disabled = !running;
   els.stopBtn.disabled = !running;
-}
-
-function appendTranscript(role, text, forceNew = false) {
-  if (!text) return;
-  if (!forceNew && lastTranscriptRole === role && lastTranscriptEl) {
-    lastTranscriptEl.textContent += text;
-  } else {
-    const div = document.createElement('div');
-    div.className = `msg ${role}`;
-    div.textContent = text;
-    els.transcriptLog.appendChild(div);
-    lastTranscriptRole = role;
-    lastTranscriptEl = div;
-  }
-  els.transcriptLog.scrollTop = els.transcriptLog.scrollHeight;
 }
 
 function formatTokens(n) {
@@ -103,8 +133,8 @@ function updateUsagePill(u) {
     return;
   }
   const cost = Number(u?.estCostUsd || 0);
-  const costText = cost >= 0.01 ? `$${cost.toFixed(2)}` : `<$0.01`;
-  els.usagePill.textContent = `${formatTokens(total)} tok · ~${costText}`;
+  const costText = cost >= 0.01 ? `$${cost.toFixed(2)}` : '<$0.01';
+  els.usagePill.textContent = `${formatTokens(total)} · ~${costText}`;
   els.usagePill.title =
     `In: ${Number(u.input || 0).toLocaleString()} · ` +
     `Out: ${Number(u.output || 0).toLocaleString()} · ` +
@@ -113,14 +143,47 @@ function updateUsagePill(u) {
   els.usagePill.classList.remove('hidden');
 }
 
+function updateLiveCaption(text) {
+  const clean = String(text || '').trim();
+  if (!clean) {
+    els.liveCaption.classList.add('hidden');
+    els.liveCaption.textContent = '';
+    return;
+  }
+  const snippet = clean.length > 140 ? `…${clean.slice(-140)}` : clean;
+  els.liveCaption.textContent = snippet;
+  els.liveCaption.classList.remove('hidden');
+}
+
+function appendTranscript(role, text, forceNew = false) {
+  if (!text) return;
+  els.transcriptEmpty.classList.add('hidden');
+  if (!forceNew && lastTranscriptRole === role && lastTranscriptEl) {
+    lastTranscriptEl.textContent += text;
+  } else {
+    const div = document.createElement('div');
+    div.className = `msg ${role}`;
+    div.textContent = text;
+    els.transcriptLog.appendChild(div);
+    lastTranscriptRole = role;
+    lastTranscriptEl = div;
+  }
+  updateLiveCaption(lastTranscriptEl.textContent);
+  els.tabTranscript.scrollTop = els.tabTranscript.scrollHeight;
+}
+
 function appendToolEvent(ev) {
+  els.toolEmpty.classList.add('hidden');
   const item = document.createElement('div');
   item.className = 'tool-item';
+
   const top = document.createElement('div');
   top.className = 'tool-top';
 
   const name = document.createElement('span');
+  name.className = 'tool-name';
   name.textContent = ev.tool;
+
   const status = document.createElement('span');
   status.className = `tool-status ${ev.status}`;
   status.textContent = ev.durationMs != null ? `${ev.status} · ${ev.durationMs}ms` : ev.status;
@@ -140,7 +203,7 @@ function appendToolEvent(ev) {
 function showConfirm(msg) {
   currentConfirmId = msg.id;
   els.confirmTool.textContent = msg.tool;
-  els.confirmReason.textContent = msg.reason || 'Confirm this action?';
+  els.confirmReason.textContent = msg.reason || 'Allow this action on your PC?';
   els.confirmArgs.textContent = msg.argsPretty || '';
   els.confirmCard.classList.remove('hidden');
   setVisualState('confirming', msg.tool);
@@ -238,8 +301,9 @@ async function startMicCapture() {
   captureWorklet.port.onmessage = (event) => {
     const { pcm, rms } = event.data || {};
     if (typeof rms === 'number') {
-      const scale = muted ? 1 : 1 + Math.min(0.42, rms * 2.2);
-      els.orbRing.style.transform = `scale(${scale.toFixed(3)})`;
+      const energy = muted ? 0 : Math.min(1, rms * 3.8);
+      els.orbRing.style.transform = `scale(${(1 + energy * 0.28).toFixed(3)})`;
+      els.orbHalo.style.transform = `scale(${(1 + energy * 0.36).toFixed(3)})`;
     }
     if (pcm && !muted && ws && ws.readyState === WebSocket.OPEN && liveActive) {
       ws.send(pcm);
@@ -263,6 +327,7 @@ function stopMicCapture() {
     captureStream = null;
   }
   els.orbRing.style.transform = 'scale(1)';
+  els.orbHalo.style.transform = 'scale(1)';
 }
 
 function wsUrl() {
@@ -287,7 +352,7 @@ function connectWebSocket() {
       case 'ready':
         els.keyBanner.classList.toggle('hidden', msg.apiKeyConfigured);
         if (typeof msg.toolCount === 'number') {
-          els.toolCountLabel.textContent = `${msg.toolCount} tools`;
+          els.toolCountLabel.textContent = String(msg.toolCount);
         }
         break;
       case 'state':
@@ -310,10 +375,17 @@ function connectWebSocket() {
       case 'tool_event':
         appendToolEvent(msg);
         break;
-      case 'screen_preview':
-        els.previewImg.src = `data:${msg.mimeType};base64,${msg.data}`;
+      case 'screen_preview': {
+        const src = `data:${msg.mimeType};base64,${msg.data}`;
+        els.previewImg.src = src;
+        els.lightboxImg.src = src;
+        els.screenEmpty.classList.add('hidden');
         els.previewWrap.classList.remove('hidden');
+        if (activeTab !== 'screen') {
+          els.screenDot.classList.remove('hidden');
+        }
         break;
+      }
       case 'confirm_request':
         showConfirm(msg);
         break;
@@ -359,12 +431,20 @@ async function waitForWsOpen(sock) {
   });
 }
 
+function setMutedUI(next) {
+  muted = next;
+  els.muteBtn.classList.toggle('is-muted', muted);
+  els.muteBtn.title = muted ? 'Unmute' : 'Mute';
+  els.muteBtn.setAttribute('aria-label', muted ? 'Unmute microphone' : 'Mute microphone');
+  els.muteIcon.innerHTML = muted ? MIC_OFF_SVG : MIC_SVG;
+}
+
 async function startVoice() {
   try {
-    muted = false;
-    els.muteBtn.textContent = 'Mute';
+    setMutedUI(false);
     lastTranscriptRole = null;
     lastTranscriptEl = null;
+    updateLiveCaption('');
     ensurePlaybackCtx();
     setVisualState('connecting');
     const sock = connectWebSocket();
@@ -397,8 +477,7 @@ els.toggleBtn.addEventListener('click', startVoice);
 els.stopBtn.addEventListener('click', stopVoice);
 
 els.muteBtn.addEventListener('click', () => {
-  muted = !muted;
-  els.muteBtn.textContent = muted ? 'Unmute' : 'Mute';
+  setMutedUI(!muted);
   if (liveActive) setVisualState('listening');
 });
 
@@ -427,12 +506,26 @@ els.textForm.addEventListener('submit', async (e) => {
 
 els.clearTranscriptBtn.addEventListener('click', () => {
   els.transcriptLog.innerHTML = '';
+  els.transcriptEmpty.classList.remove('hidden');
   lastTranscriptRole = null;
   lastTranscriptEl = null;
+  updateLiveCaption('');
 });
 
 els.hidePreviewBtn.addEventListener('click', () => {
   els.previewWrap.classList.add('hidden');
+  els.screenEmpty.classList.remove('hidden');
+});
+
+function openLightbox() {
+  if (!els.previewImg.src) return;
+  els.lightbox.classList.remove('hidden');
+}
+els.previewImg.addEventListener('click', openLightbox);
+els.expandPreviewBtn.addEventListener('click', openLightbox);
+els.closeLightboxBtn.addEventListener('click', () => els.lightbox.classList.add('hidden'));
+els.lightbox.addEventListener('click', (e) => {
+  if (e.target === els.lightbox) els.lightbox.classList.add('hidden');
 });
 
 els.logoutBtn.addEventListener('click', async () => {
@@ -445,6 +538,7 @@ els.logoutBtn.addEventListener('click', async () => {
 els.loginForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   els.loginError.classList.add('hidden');
+  els.loginCard.classList.remove('shake');
   const res = await fetch('./api/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -454,6 +548,8 @@ els.loginForm.addEventListener('submit', async (e) => {
   if (!res.ok || !data.ok) {
     els.loginError.textContent = data.error || 'Incorrect PIN';
     els.loginError.classList.remove('hidden');
+    void els.loginCard.offsetWidth;
+    els.loginCard.classList.add('shake');
     return;
   }
   els.pinInput.value = '';
@@ -475,7 +571,7 @@ async function boot() {
     els.voiceSelect.value = data.voice;
   }
   if (typeof data.toolCount === 'number') {
-    els.toolCountLabel.textContent = `${data.toolCount} tools`;
+    els.toolCountLabel.textContent = String(data.toolCount);
   }
   connectWebSocket();
 }
