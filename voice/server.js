@@ -21,9 +21,9 @@ const CHECK_TOOLS_ONLY = process.argv.includes('--check-tools');
 const TEST_RESOLVER_IDX = process.argv.indexOf('--test-resolver');
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number.parseInt(process.env.PORT || '8780', 10);
-const DEFAULT_MODEL = process.env.VOICE_MODEL || 'gemini-2.5-flash-native-audio-preview-12-2025';
+const DEFAULT_MODEL = process.env.VOICE_MODEL || 'gemini-4-live';
 const DEFAULT_VOICE = process.env.VOICE_NAME || 'Aoede';
-const DEFAULT_LANGUAGE = (process.env.VOICE_LANGUAGE || 'en-US').trim();
+const DEFAULT_LANGUAGE = (process.env.VOICE_LANGUAGE || 'en-IN').trim();
 const MCP_PROFILE = process.env.MCP_PROFILE || 'full';
 const SESSION_COOKIE = 'gpc_voice_session';
 const CONFIRM_TIMEOUT_MS = 60_000;
@@ -572,13 +572,22 @@ wss.on('connection', (ws) => {
       if (liveSession && sessionActive) {
         try {
           await liveSession.sendRealtimeInput({
-            media: {
+            video: {
               mimeType: img.mimeType,
               data: img.data,
             },
           });
-        } catch (imgErr) {
-          console.error('[voice] Failed sending image to Live API:', imgErr?.message || imgErr);
+        } catch {
+          try {
+            await liveSession.sendRealtimeInput({
+              media: {
+                mimeType: img.mimeType,
+                data: img.data,
+              },
+            });
+          } catch (imgErr) {
+            console.error('[voice] Failed sending image to Live API:', imgErr?.message || imgErr);
+          }
         }
       }
     }

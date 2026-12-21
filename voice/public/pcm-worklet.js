@@ -1,35 +1,42 @@
 class PcmCaptureProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.ratio = sampleRate / 16000;
-    this.remainder = 0;
+    this.targetRate = 16000;
+    this.ratio = sampleRate / this.targetRate;
+    this.acc = 0;
+    this.count = 0;
+    this.phase = 0;
     this.buffer = [];
-    this.chunkSize = 1600; // 100 ms @ 16 kHz
+    this.chunkSize = 640; // 40 ms @ 16 kHz for crisp, low-latency streaming
+    this.rmsFrames = 0;
+    this.rmsSumSq = 0;
   }
 
   process(inputs) {
     const input = inputs[0]?.[0];
     if (!input || input.length === 0) return true;
 
-    // Simple energy calc for orb animation
-    let sumSq = 0;
+    // Track mic energy for orb feedback
     for (let i = 0; i < input.length; i++) {
-      sumSq += input[i] * input[i];
+      const s = input[i];
+      this.rmsSumSq += s * s;
     }
-    const rms = Math.sqrt(sumSq / input.length);
+    this.rmsFrames += input.length;
 
-    // Downsample float32 mic audio to 16 kHz Int16 PCM
-    let pos = this.remainder;
-    while (pos < input.length) {
-      const idx = Math.floor(pos);
-      const frac = pos - idx;
-      const s0 = input[idx];
-      const s1 = idx + 1 < input.length ? input[idx + 1] : s0;
-      const sample = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac));
-      this.buffer.push(sample < 0 ? sample * 0x8000 : sample * 0x7fff);
-      pos += this.ratio;
+    // Anti-aliased box-filter (window average) downsampling to 16 kHz Int16 PCM.
+    // Preserves crisp consonants (t, s, ch, sh) when downsampling from 48 kHz / 44.1 kHz.
+    for (let i = 0; i < input.length; i++) {
+      this.acc += input[i];
+      this.count += 1;
+      this.phase += 1;
+      if (this.phase >= this.ratio) {
+        this.phase -= this.ratio;
+        const avg = Math.max(-1, Math.min(1, this.acc / this.count));
+        this.buffer.push(avg < 0 ? avg * 0x8000 : avg * 0x7fff);
+        this.acc = 0;
+        this.count = 0;
+      }
     }
-    this.remainder = pos - input.length;
 
     if (this.buffer.length >= this.chunkSize) {
       const out = new Int16Array(this.buffer.length);
@@ -37,9 +44,10 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
         out[i] = this.buffer[i];
       }
       this.buffer = [];
+      const rms = this.rmsFrames > 0 ? Math.sqrt(this.rmsSumSq / this.rmsFrames) : 0;
+      this.rmsFrames = 0;
+      this.rmsSumSq = 0;
       this.port.postMessage({ pcm: out.buffer, rms }, [out.buffer]);
-    } else if (rms > 0.01) {
-      this.port.postMessage({ rms });
     }
 
     return true;

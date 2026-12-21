@@ -134,10 +134,17 @@ function base64ToInt16(b64) {
   return new Int16Array(bytes.buffer);
 }
 
+function parseSampleRate(mimeType, fallback = 24000) {
+  const m = String(mimeType || '').match(/rate=(\d+)/i);
+  if (!m) return fallback;
+  const r = Number.parseInt(m[1], 10);
+  return Number.isFinite(r) && r >= 8000 && r <= 48000 ? r : fallback;
+}
+
 function ensurePlaybackCtx() {
   if (!playbackCtx) {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    playbackCtx = new AudioCtx({ sampleRate: 24000 });
+    playbackCtx = new AudioCtx();
     nextPlayTime = playbackCtx.currentTime;
   }
   if (playbackCtx.state === 'suspended') {
@@ -146,12 +153,13 @@ function ensurePlaybackCtx() {
   return playbackCtx;
 }
 
-function playPcmChunk(base64Data) {
+function playPcmChunk(base64Data, mimeType) {
   const ctx = ensurePlaybackCtx();
   const int16 = base64ToInt16(base64Data);
   if (int16.length === 0) return;
 
-  const buffer = ctx.createBuffer(1, int16.length, 24000);
+  const rate = parseSampleRate(mimeType, 24000);
+  const buffer = ctx.createBuffer(1, int16.length, rate);
   const channel = buffer.getChannelData(0);
   for (let i = 0; i < int16.length; i++) {
     channel[i] = int16[i] / 0x8000;
@@ -162,7 +170,9 @@ function playPcmChunk(base64Data) {
   src.connect(ctx.destination);
 
   const now = ctx.currentTime;
-  if (nextPlayTime < now + 0.02) nextPlayTime = now + 0.04;
+  if (nextPlayTime < now + 0.01) {
+    nextPlayTime = now + 0.03;
+  }
   src.start(nextPlayTime);
   nextPlayTime += buffer.duration;
 
@@ -263,7 +273,7 @@ function connectWebSocket() {
         setVisualState(msg.state, msg.tool || '');
         break;
       case 'audio':
-        playPcmChunk(msg.data);
+        playPcmChunk(msg.data, msg.mimeType);
         break;
       case 'interrupted':
         clearPlayback();
