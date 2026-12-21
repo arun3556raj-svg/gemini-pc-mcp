@@ -366,6 +366,81 @@ if (CHECK_TOOLS_ONLY) {
   }
 }
 
+const VALID_UIA_CONTROL_TYPES = new Set([
+  'Button', 'Edit', 'ComboBox', 'CheckBox', 'RadioButton', 'MenuItem', 'TabItem',
+  'Hyperlink', 'ListItem', 'TreeItem', 'Slider', 'SplitButton', 'DataItem',
+  'Document', 'Text', 'Group', 'Pane', 'Window', 'Tab', 'List', 'Tree', 'Menu',
+  'ToolBar', 'StatusBar', 'ScrollBar', 'Image', 'TitleBar', 'Header', 'HeaderItem',
+  'Table', 'DataGrid', 'Calendar', 'ProgressBar', 'Spinner', 'Custom',
+]);
+
+// Order parallel GUI tool calls sent in the same model batch:
+// focus/click -> type -> press enter/hotkey -> inspect/capture.
+function guiCallOrderRank(call) {
+  const name = String(call?.name || '').toLowerCase();
+  const action = String(call?.args?.action || '').toLowerCase();
+  if (name === 'window_manage' && action === 'focus') return 1;
+  if (name === 'ui_click') return 2;
+  if (name === 'mouse_action' && (action === 'click' || action === 'double_click' || action === 'right_click' || action === 'move')) return 2;
+  if (name === 'keyboard_action' && action === 'type_text') return 3;
+  if (name === 'keyboard_action' && (action === 'key_press' || action === 'hotkey')) return 4;
+  if (name === 'screen_capture' || name === 'ui_inspect') return 5;
+  return 3;
+}
+
+function orderToolCallsSafely(calls) {
+  if (!Array.isArray(calls) || calls.length <= 1) return calls || [];
+  // Only reorder if the batch actually mixes click + keyboard input.
+  const hasClick = calls.some((c) => guiCallOrderRank(c) === 2);
+  const hasKey = calls.some((c) => guiCallOrderRank(c) === 3 || guiCallOrderRank(c) === 4);
+  if (!hasClick || !hasKey) return calls;
+  return calls
+    .map((call, idx) => ({ call, idx, rank: guiCallOrderRank(call) }))
+    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx))
+    .map((item) => item.call);
+}
+
+// Modality-aware estimate using published Gemini Live Paid Tier rates (per 1M tokens).
+function estimateTurnCostUsd(usage) {
+  const inRates = { AUDIO: 3.0, IMAGE: 1.0, VIDEO: 1.0, TEXT: 0.75 };
+  const outRates = { AUDIO: 12.0, TEXT: 4.5 };
+
+  let cost = 0;
+  const inDetails = Array.isArray(usage.promptTokensDetails) ? usage.promptTokensDetails : [];
+  if (inDetails.length > 0) {
+    let detailedIn = 0;
+    for (const d of inDetails) {
+      const mod = String(d?.modality || 'AUDIO').toUpperCase();
+      const count = Number(d?.tokenCount || 0);
+      detailedIn += count;
+      cost += (count / 1_000_000) * (inRates[mod] ?? 3.0);
+    }
+    const remainderIn = Math.max(0, Number(usage.promptTokenCount || 0) - detailedIn);
+    cost += (remainderIn / 1_000_000) * 0.75;
+  } else {
+    cost += (Number(usage.promptTokenCount || 0) / 1_000_000) * 3.0;
+  }
+
+  const outDetails = Array.isArray(usage.responseTokensDetails) ? usage.responseTokensDetails : [];
+  if (outDetails.length > 0) {
+    let detailedOut = 0;
+    for (const d of outDetails) {
+      const mod = String(d?.modality || 'AUDIO').toUpperCase();
+      const count = Number(d?.tokenCount || 0);
+      detailedOut += count;
+      cost += (count / 1_000_000) * (outRates[mod] ?? 12.0);
+    }
+    const remainderOut = Math.max(0, Number(usage.responseTokenCount || 0) - detailedOut);
+    cost += (remainderOut / 1_000_000) * 4.5;
+  } else {
+    cost += (Number(usage.responseTokenCount || 0) / 1_000_000) * 12.0;
+  }
+
+  // Thinking tokens are billed at output rate.
+  cost += (Number(usage.thoughtsTokenCount || 0) / 1_000_000) * 12.0;
+  return cost;
+}
+
 const SYSTEM_INSTRUCTION = `You are a concise, fast, natural voice assistant controlling the user's Windows PC through the attached tools.
 
 Style & voice:
@@ -378,8 +453,10 @@ Workflow pipeline (follow strictly):
    - Call app_launch once with the plain app name (e.g. "Telegram", "Antigravity", "Chrome", "VS Code"). The bridge automatically focuses already-open windows and resolves Start Menu shortcuts, Store/UWP apps, and web fallbacks.
    - NEVER pass a person's name, chat title, or message subject (like "Laura chat") to app_launch. First open the messaging app itself, then search or click inside it.
    - If app_launch fails, DO NOT retry with spelling variants ("telegram", "Telegram", "Telegram.exe"). Read the returned suggestions or tell the user the app wasn't found.
-2. Reading & clicking the screen:
-   - Prefer ui_inspect / ui_click with SHORT button/menu/tab keywords (never an entire browser tab title).
+2. Reading & clicking the screen (preserve tab continuity):
+   - Stay inside the user's current tab/app when exploring or searching — don't open a separate new tab unless they ask.
+   - When clicking a search box/field, typing, and pressing Enter, prefer gui_batch in strict order (click -> type_text -> key_press enter) rather than separate parallel calls.
+   - Prefer ui_inspect / ui_click with SHORT button/menu/tab keywords (never an entire browser tab title, and omit control_type unless you're sure it's a standard Windows UIA type like Button, Edit, ListItem, TabItem, Hyperlink, MenuItem).
    - If ui_inspect returns an error or falls back to an attached screenshot, inspect the image directly and use mouse_action with coord_space "screenshot" instead of retrying ui_inspect.
    - Use screen_capture anytime you need visual confirmation of what's on screen.
 3. Multi-step efficiency:
@@ -486,7 +563,13 @@ wss.on('connection', (ws) => {
   let liveSession = null;
   let closed = false;
   let sessionActive = false;
+  let sessionUsage = { input: 0, output: 0, thoughts: 0, total: 0, turns: 0, estCostUsd: 0 };
   const pendingConfirms = new Map(); // confirmId -> { resolve, timer, tool }
+
+  function resetUsage() {
+    sessionUsage = { input: 0, output: 0, thoughts: 0, total: 0, turns: 0, estCostUsd: 0 };
+    sendJson(ws, { type: 'usage', ...sessionUsage });
+  }
 
   function clearPendingConfirms(reason = 'Cancelled by user') {
     for (const [id, entry] of pendingConfirms.entries()) {
@@ -720,6 +803,23 @@ wss.on('connection', (ws) => {
       return { formatted: attempt.formatted };
     }
 
+    // 4. Sanitize hallucinated UIA control_type values (e.g. "StandardIconButton") so ui_click matches by name.
+    if (toolName === 'ui_click' && args?.control_type) {
+      const ct = String(args.control_type).trim();
+      const matched = [...VALID_UIA_CONTROL_TYPES].find((v) => v.toLowerCase() === ct.toLowerCase());
+      const cleanedArgs = { ...args };
+      if (matched) {
+        cleanedArgs.control_type = matched;
+      } else {
+        delete cleanedArgs.control_type;
+      }
+      const attempt = await callMcpSafe(toolName, cleanedArgs);
+      return {
+        formatted: attempt.formatted,
+        note: matched ? undefined : `Ignored unknown control_type "${ct}"`,
+      };
+    }
+
     const attempt = await callMcpSafe(toolName, args);
     return { formatted: attempt.formatted };
   }
@@ -813,6 +913,7 @@ wss.on('connection', (ws) => {
     }
 
     await stopLiveSession(false);
+    resetUsage();
     sendJson(ws, { type: 'state', state: 'connecting' });
 
     const voiceName = ALLOWED_VOICES.has(opts.voice) ? opts.voice : DEFAULT_VOICE;
@@ -881,11 +982,38 @@ wss.on('connection', (ws) => {
               }
             }
 
+            if (message.usageMetadata) {
+              const u = message.usageMetadata;
+              const inTok = Number(u.promptTokenCount || 0);
+              const outTok = Number(u.responseTokenCount || 0);
+              const thoughtTok = Number(u.thoughtsTokenCount || 0);
+              const totTok = Number(u.totalTokenCount || (inTok + outTok + thoughtTok));
+              sessionUsage.input += inTok;
+              sessionUsage.output += outTok;
+              sessionUsage.thoughts += thoughtTok;
+              sessionUsage.total += totTok;
+              sessionUsage.turns += 1;
+              sessionUsage.estCostUsd += estimateTurnCostUsd(u);
+              sendJson(ws, { type: 'usage', ...sessionUsage });
+            }
+
             if (message.toolCall?.functionCalls?.length) {
+              const ordered = orderToolCallsSafely(message.toolCall.functionCalls);
+              const reordered = ordered.some((c, i) => c !== message.toolCall.functionCalls[i]);
+              if (reordered) {
+                console.log('[voice] Reordered parallel GUI calls:', ordered.map((c) => c.name).join(' -> '));
+              }
               const responses = [];
-              for (const call of message.toolCall.functionCalls) {
+              let prevRank = 0;
+              for (const call of ordered) {
+                const rank = guiCallOrderRank(call);
+                // Small settle pause between clicking a field and typing into it.
+                if (prevRank === 2 && (rank === 3 || rank === 4)) {
+                  await new Promise((r) => setTimeout(r, 120));
+                }
                 const resp = await handleToolCall(call);
                 responses.push(resp);
+                prevRank = rank;
               }
               if (liveSession && sessionActive) {
                 try {

@@ -5,6 +5,7 @@ const els = {
   loginError: document.getElementById('loginError'),
   appScreen: document.getElementById('appScreen'),
   statusBadge: document.getElementById('statusBadge'),
+  usagePill: document.getElementById('usagePill'),
   voiceSelect: document.getElementById('voiceSelect'),
   logoutBtn: document.getElementById('logoutBtn'),
   keyBanner: document.getElementById('keyBanner'),
@@ -85,6 +86,31 @@ function appendTranscript(role, text, forceNew = false) {
     lastTranscriptEl = div;
   }
   els.transcriptLog.scrollTop = els.transcriptLog.scrollHeight;
+}
+
+function formatTokens(n) {
+  const num = Number(n || 0);
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
+  if (num >= 1000) return `${(num / 1000).toFixed(1)}k`;
+  return String(num);
+}
+
+function updateUsagePill(u) {
+  if (!els.usagePill) return;
+  const total = Number(u?.total || 0);
+  if (total <= 0) {
+    els.usagePill.classList.add('hidden');
+    return;
+  }
+  const cost = Number(u?.estCostUsd || 0);
+  const costText = cost >= 0.01 ? `$${cost.toFixed(2)}` : `<$0.01`;
+  els.usagePill.textContent = `${formatTokens(total)} tok · ~${costText}`;
+  els.usagePill.title =
+    `In: ${Number(u.input || 0).toLocaleString()} · ` +
+    `Out: ${Number(u.output || 0).toLocaleString()} · ` +
+    `Think: ${Number(u.thoughts || 0).toLocaleString()} · ` +
+    `Turns: ${u.turns || 0} · Est. paid cost: $${cost.toFixed(4)}`;
+  els.usagePill.classList.remove('hidden');
 }
 
 function appendToolEvent(ev) {
@@ -297,6 +323,9 @@ function connectWebSocket() {
       case 'error':
         els.stateText.textContent = msg.message;
         appendToolEvent({ tool: 'system', status: 'error', summary: msg.message });
+        break;
+      case 'usage':
+        updateUsagePill(msg);
         break;
       default:
         break;
