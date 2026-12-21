@@ -6,14 +6,17 @@ const els = {
   loginError: document.getElementById('loginError'),
   appScreen: document.getElementById('appScreen'),
   statusBadge: document.getElementById('statusBadge'),
-  usagePill: document.getElementById('usagePill'),
+  sessionTimer: document.getElementById('sessionTimer'),
+  usageTokens: document.getElementById('usageTokens'),
+  usageTokensCell: document.getElementById('usageTokensCell'),
+  usageCost: document.getElementById('usageCost'),
+  usageCostCell: document.getElementById('usageCostCell'),
   voiceSelect: document.getElementById('voiceSelect'),
   logoutBtn: document.getElementById('logoutBtn'),
   keyBanner: document.getElementById('keyBanner'),
-  orbBtn: document.getElementById('orbBtn'),
-  orbHalo: document.getElementById('orbHalo'),
-  orbRing: document.getElementById('orbRing'),
   stateText: document.getElementById('stateText'),
+  metaModel: document.getElementById('metaModel'),
+  ledGrid: document.getElementById('ledGrid'),
   liveCaption: document.getElementById('liveCaption'),
   confirmCard: document.getElementById('confirmCard'),
   confirmTool: document.getElementById('confirmTool'),
@@ -21,14 +24,14 @@ const els = {
   confirmArgs: document.getElementById('confirmArgs'),
   allowBtn: document.getElementById('allowBtn'),
   denyBtn: document.getElementById('denyBtn'),
-  tabButtons: Array.from(document.querySelectorAll('.seg-btn')),
-  tabTranscript: document.getElementById('tabTranscript'),
-  tabActions: document.getElementById('tabActions'),
-  tabScreen: document.getElementById('tabScreen'),
-  screenDot: document.getElementById('screenDot'),
+  transcriptScroll: document.getElementById('transcriptScroll'),
   transcriptEmpty: document.getElementById('transcriptEmpty'),
   transcriptLog: document.getElementById('transcriptLog'),
   clearTranscriptBtn: document.getElementById('clearTranscriptBtn'),
+  tabButtons: Array.from(document.querySelectorAll('.mtab')),
+  tabActions: document.getElementById('tabActions'),
+  tabScreen: document.getElementById('tabScreen'),
+  screenDot: document.getElementById('screenDot'),
   toolEmpty: document.getElementById('toolEmpty'),
   toolLog: document.getElementById('toolLog'),
   toolCountLabel: document.getElementById('toolCountLabel'),
@@ -44,23 +47,53 @@ const els = {
   textInput: document.getElementById('textInput'),
   muteBtn: document.getElementById('muteBtn'),
   muteIcon: document.getElementById('muteIcon'),
-  toggleBtn: document.getElementById('toggleBtn'),
+  muteLabel: document.getElementById('muteLabel'),
+  orbBtn: document.getElementById('orbBtn'),
+  micKeyIcon: document.getElementById('micKeyIcon'),
   stopBtn: document.getElementById('stopBtn'),
 };
 
 const MIC_SVG = `
-  <rect x="7.5" y="2.8" width="5" height="8.7" rx="2.5" stroke="currentColor" stroke-width="1.6" />
-  <path d="M5 9.5a5 5 0 0 0 10 0M10 14.5v2.7M7.5 17.2h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />`;
-const MIC_OFF_SVG = `
-  <path d="M3.5 3.5l13 13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
-  <path d="M7.5 7.5V5.3a2.5 2.5 0 0 1 5 0v4.2M12.5 11.5a2.5 2.5 0 0 1-4.2 1.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-  <path d="M5 9.5a5 5 0 0 0 8.5 3.5M15 9.5a5 5 0 0 1-.4 2M10 14.5v2.7M7.5 17.2h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />`;
+  <rect x="9" y="3.5" width="6" height="10.5" rx="3" stroke="currentColor" stroke-width="2.1" />
+  <path d="M6 11a6 6 0 0 0 12 0M12 17v3.5M8.5 20.5h7" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" />`;
+const STOP_SVG = `<rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" />`;
+const MUTE_MIC_SVG = `
+  <rect x="9" y="3.5" width="6" height="10.5" rx="3" stroke="currentColor" stroke-width="2" />
+  <path d="M6 11a6 6 0 0 0 12 0M12 17v3.5M9 20.5h6" stroke="currentColor" stroke-width="2" stroke-linecap="round" />`;
+const MUTE_OFF_SVG = `
+  <path d="M4 4l16 16" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+  <path d="M9 9v2a3 3 0 0 0 5.1 2.1M15 9.5V6.5a3 3 0 0 0-5.8-1" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+  <path d="M6 11a6 6 0 0 0 9.6 4.8M12 17v3.5M9 20.5h6" stroke="currentColor" stroke-width="2" stroke-linecap="round" />`;
+
+// Build 24-column x 8-row LED meter matrix
+const LED_COLS = 24;
+const LED_ROWS = 8;
+const ledCols = [];
+const colHeights = new Array(LED_COLS).fill(0);
+for (let c = 0; c < LED_COLS; c++) {
+  const col = document.createElement('div');
+  col.className = 'led-col';
+  const segs = [];
+  for (let r = 0; r < LED_ROWS; r++) {
+    const sp = document.createElement('span');
+    col.appendChild(sp);
+    segs.push(sp);
+  }
+  els.ledGrid.appendChild(col);
+  ledCols.push(segs);
+}
 
 let ws = null;
 let liveActive = false;
+let currentState = 'idle';
 let muted = false;
 let currentConfirmId = null;
-let activeTab = 'transcript';
+let activeTab = 'actions';
+let currentRms = 0;
+
+// Timer state
+let timerStart = 0;
+let timerInterval = null;
 
 // Audio capture & playback state
 let captureCtx = null;
@@ -81,78 +114,129 @@ function setActiveTab(name) {
     btn.classList.toggle('active', isMatch);
     btn.setAttribute('aria-selected', String(isMatch));
   }
-  els.tabTranscript.classList.toggle('active', name === 'transcript');
   els.tabActions.classList.toggle('active', name === 'actions');
   els.tabScreen.classList.toggle('active', name === 'screen');
   if (name === 'screen') {
     els.screenDot.classList.add('hidden');
   }
-  els.clearTranscriptBtn.classList.toggle('hidden', name !== 'transcript');
 }
 
 for (const btn of els.tabButtons) {
   btn.addEventListener('click', () => setActiveTab(btn.dataset.tab));
 }
 
-function setVisualState(state, detail = '') {
-  document.body.dataset.state = state;
-  els.orbBtn.className = `orb ${state}`;
-  els.statusBadge.className = `status-pill ${state}`;
+// Smooth LED meter loop driven by real mic RMS + state
+let animPhase = 0;
+setInterval(() => {
+  animPhase += 0.35;
+  for (let c = 0; c < LED_COLS; c++) {
+    const env = Math.sin((c / (LED_COLS - 1)) * Math.PI);
+    let target = 0;
+    if (currentState === 'listening' && !muted) {
+      const energy = Math.min(1, currentRms * 4.5);
+      const wave = 0.25 + 0.75 * Math.abs(Math.sin(animPhase * 1.1 + c * 0.42));
+      const baseFloor = 0.14;
+      target = Math.round((baseFloor + energy * wave * 1.15) * (0.45 + 0.55 * env) * LED_ROWS);
+    } else if (currentState === 'acting') {
+      const sweep = Math.abs(Math.sin(animPhase * 0.75 + c * 0.35));
+      target = Math.round((0.18 + sweep * 0.72) * (0.4 + 0.6 * env) * LED_ROWS);
+    } else if (currentState === 'connecting') {
+      const scan = Math.abs((animPhase * 2) % LED_COLS - c) < 2.2 ? 5 : 1;
+      target = scan;
+    } else if (currentState === 'confirming') {
+      target = (Math.floor(animPhase) % 2 === 0 && c % 2 === 0) ? 5 : 2;
+    } else {
+      target = (c % 4 === 0) ? 1 : 0;
+    }
+    target = Math.max(0, Math.min(LED_ROWS, target));
+    // Snappy attack, smooth decay
+    colHeights[c] = target > colHeights[c] ? target : Math.max(target, colHeights[c] - 1);
+    const h = colHeights[c];
+    const segs = ledCols[c];
+    for (let r = 0; r < LED_ROWS; r++) {
+      segs[r].classList.toggle('on', r < h && r < LED_ROWS - 2);
+      segs[r].classList.toggle('hot', r < h && r >= LED_ROWS - 2);
+    }
+  }
+  currentRms *= 0.82;
+}, 80);
 
-  const labels = {
-    idle: ['Ready', 'Tap the orb to begin'],
-    connecting: ['Connecting', 'Connecting to Gemini Live…'],
-    listening: [muted ? 'Muted' : 'Listening', muted ? 'Microphone muted' : 'Listening — interrupt anytime'],
-    acting: ['Working', detail ? `Running ${detail}` : 'Controlling your PC…'],
-    confirming: ['Confirm', `Approval needed for ${detail || 'this action'}`],
+function startTimer() {
+  if (timerInterval) return;
+  timerStart = Date.now();
+  timerInterval = setInterval(() => {
+    const elapsed = (Date.now() - timerStart) / 1000;
+    const mins = String(Math.floor(elapsed / 60)).padStart(2, '0');
+    const secs = String(Math.floor(elapsed % 60)).padStart(2, '0');
+    const tenths = Math.floor((elapsed % 1) * 10);
+    els.sessionTimer.textContent = `${mins}:${secs}.${tenths}`;
+  }, 100);
+}
+
+function stopTimer() {
+  if (timerInterval) {
+    clearInterval(timerInterval);
+    timerInterval = null;
+  }
+}
+
+function setVisualState(state, detail = '') {
+  currentState = state;
+  document.body.dataset.state = state;
+
+  const map = {
+    idle: ['READY', 'TAP MIC TO BEGIN · 16 KHZ PCM / 40 MS'],
+    connecting: ['CONNECTING', 'OPENING GEMINI LIVE WEBSOCKET…'],
+    listening: [muted ? 'MUTED' : 'LISTENING', muted ? 'MIC MUTED · TAP MUTE TO RESUME' : 'LISTENING · INTERRUPT ANYTIME'],
+    acting: ['WORKING', detail ? `RUNNING ${String(detail).toUpperCase()}…` : 'EXECUTING PC ACTION…'],
+    confirming: ['CONFIRM', `APPROVAL REQUIRED · ${String(detail || 'ACTION').toUpperCase()}`],
   };
-  const [badge, msg] = labels[state] || labels.idle;
+  const [badge, msg] = map[state] || map.idle;
   els.statusBadge.textContent = badge;
   els.stateText.textContent = msg;
 
   const running = state !== 'idle';
   liveActive = running;
-  els.toggleBtn.textContent = running ? 'Live Voice Active' : 'Start Live Voice';
-  els.toggleBtn.disabled = running;
   els.muteBtn.disabled = !running;
   els.stopBtn.disabled = !running;
+  els.micKeyIcon.innerHTML = running ? STOP_SVG : MIC_SVG;
+  els.orbBtn.setAttribute('aria-label', running ? 'Stop live voice' : 'Start live voice');
+
+  if (running) startTimer();
+  else stopTimer();
 }
 
 function formatTokens(n) {
   const num = Number(n || 0);
   if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
-  if (num >= 1000) return `${(num / 1000).toFixed(1)}k`;
+  if (num >= 1000) return `${(num / 1000).toFixed(1)}K`;
   return String(num);
 }
 
-function updateUsagePill(u) {
-  if (!els.usagePill) return;
+function updateUsage(u) {
   const total = Number(u?.total || 0);
-  if (total <= 0) {
-    els.usagePill.classList.add('hidden');
-    return;
-  }
   const cost = Number(u?.estCostUsd || 0);
-  const costText = cost >= 0.01 ? `$${cost.toFixed(2)}` : '<$0.01';
-  els.usagePill.textContent = `${formatTokens(total)} · ~${costText}`;
-  els.usagePill.title =
-    `In: ${Number(u.input || 0).toLocaleString()} · ` +
-    `Out: ${Number(u.output || 0).toLocaleString()} · ` +
-    `Think: ${Number(u.thoughts || 0).toLocaleString()} · ` +
-    `Turns: ${u.turns || 0} · Est. paid cost: $${cost.toFixed(4)}`;
-  els.usagePill.classList.remove('hidden');
+  els.usageTokens.textContent = formatTokens(total);
+  els.usageCost.textContent = total === 0 ? '$0.00' : (cost >= 0.01 ? `$${cost.toFixed(2)}` : '<$0.01');
+  const detail =
+    `In: ${Number(u?.input || 0).toLocaleString()} · ` +
+    `Out: ${Number(u?.output || 0).toLocaleString()} · ` +
+    `Think: ${Number(u?.thoughts || 0).toLocaleString()} · ` +
+    `Turns: ${u?.turns || 0} · Paid est: $${cost.toFixed(4)}`;
+  els.usageTokensCell.title = detail;
+  els.usageCostCell.title = detail;
 }
 
-function updateLiveCaption(text) {
+function updateLiveCaption(text, isIdle = false) {
   const clean = String(text || '').trim();
   if (!clean) {
-    els.liveCaption.classList.add('hidden');
-    els.liveCaption.textContent = '';
+    els.liveCaption.textContent = 'Ready when you are. Press the orange mic button and speak naturally.';
+    els.liveCaption.classList.add('is-idle');
     return;
   }
-  const snippet = clean.length > 140 ? `…${clean.slice(-140)}` : clean;
+  const snippet = clean.length > 160 ? `…${clean.slice(-160)}` : clean;
   els.liveCaption.textContent = snippet;
-  els.liveCaption.classList.remove('hidden');
+  els.liveCaption.classList.toggle('is-idle', isIdle);
 }
 
 function appendTranscript(role, text, forceNew = false) {
@@ -168,8 +252,8 @@ function appendTranscript(role, text, forceNew = false) {
     lastTranscriptRole = role;
     lastTranscriptEl = div;
   }
-  updateLiveCaption(lastTranscriptEl.textContent);
-  els.tabTranscript.scrollTop = els.tabTranscript.scrollHeight;
+  updateLiveCaption(lastTranscriptEl.textContent, false);
+  els.transcriptScroll.scrollTop = els.transcriptScroll.scrollHeight;
 }
 
 function appendToolEvent(ev) {
@@ -186,7 +270,7 @@ function appendToolEvent(ev) {
 
   const status = document.createElement('span');
   status.className = `tool-status ${ev.status}`;
-  status.textContent = ev.durationMs != null ? `${ev.status} · ${ev.durationMs}ms` : ev.status;
+  status.textContent = ev.durationMs != null ? `${ev.durationMs}ms ${ev.status === 'done' ? 'OK' : ev.status}` : ev.status;
 
   top.append(name, status);
   item.appendChild(top);
@@ -300,10 +384,8 @@ async function startMicCapture() {
 
   captureWorklet.port.onmessage = (event) => {
     const { pcm, rms } = event.data || {};
-    if (typeof rms === 'number') {
-      const energy = muted ? 0 : Math.min(1, rms * 3.8);
-      els.orbRing.style.transform = `scale(${(1 + energy * 0.28).toFixed(3)})`;
-      els.orbHalo.style.transform = `scale(${(1 + energy * 0.36).toFixed(3)})`;
+    if (typeof rms === 'number' && !muted) {
+      currentRms = Math.max(currentRms, rms);
     }
     if (pcm && !muted && ws && ws.readyState === WebSocket.OPEN && liveActive) {
       ws.send(pcm);
@@ -326,8 +408,7 @@ function stopMicCapture() {
     captureStream.getTracks().forEach((t) => t.stop());
     captureStream = null;
   }
-  els.orbRing.style.transform = 'scale(1)';
-  els.orbHalo.style.transform = 'scale(1)';
+  currentRms = 0;
 }
 
 function wsUrl() {
@@ -353,6 +434,9 @@ function connectWebSocket() {
         els.keyBanner.classList.toggle('hidden', msg.apiKeyConfigured);
         if (typeof msg.toolCount === 'number') {
           els.toolCountLabel.textContent = String(msg.toolCount);
+        }
+        if (msg.model) {
+          els.metaModel.textContent = `${String(msg.model).replace('gemini-', 'G').toUpperCase()} · EN-IN`;
         }
         break;
       case 'state':
@@ -393,11 +477,11 @@ function connectWebSocket() {
         if (currentConfirmId === msg.id) hideConfirm();
         break;
       case 'error':
-        els.stateText.textContent = msg.message;
+        els.stateText.textContent = String(msg.message || 'ERROR').toUpperCase();
         appendToolEvent({ tool: 'system', status: 'error', summary: msg.message });
         break;
       case 'usage':
-        updateUsagePill(msg);
+        updateUsage(msg);
         break;
       default:
         break;
@@ -434,9 +518,9 @@ async function waitForWsOpen(sock) {
 function setMutedUI(next) {
   muted = next;
   els.muteBtn.classList.toggle('is-muted', muted);
-  els.muteBtn.title = muted ? 'Unmute' : 'Mute';
+  els.muteIcon.innerHTML = muted ? MUTE_OFF_SVG : MUTE_MIC_SVG;
+  els.muteLabel.textContent = muted ? 'MUTED' : 'MUTE';
   els.muteBtn.setAttribute('aria-label', muted ? 'Unmute microphone' : 'Mute microphone');
-  els.muteIcon.innerHTML = muted ? MIC_OFF_SVG : MIC_SVG;
 }
 
 async function startVoice() {
@@ -444,7 +528,7 @@ async function startVoice() {
     setMutedUI(false);
     lastTranscriptRole = null;
     lastTranscriptEl = null;
-    updateLiveCaption('');
+    els.sessionTimer.textContent = '00:00.0';
     ensurePlaybackCtx();
     setVisualState('connecting');
     const sock = connectWebSocket();
@@ -454,7 +538,7 @@ async function startVoice() {
   } catch (err) {
     stopMicCapture();
     setVisualState('idle');
-    els.stateText.textContent = err?.message || 'Microphone or connection failed.';
+    els.stateText.textContent = String(err?.message || 'MIC OR CONNECTION FAILED').toUpperCase();
   }
 }
 
@@ -473,7 +557,6 @@ els.orbBtn.addEventListener('click', () => {
   else startVoice();
 });
 
-els.toggleBtn.addEventListener('click', startVoice);
 els.stopBtn.addEventListener('click', stopVoice);
 
 els.muteBtn.addEventListener('click', () => {
@@ -509,7 +592,7 @@ els.clearTranscriptBtn.addEventListener('click', () => {
   els.transcriptEmpty.classList.remove('hidden');
   lastTranscriptRole = null;
   lastTranscriptEl = null;
-  updateLiveCaption('');
+  updateLiveCaption('', true);
 });
 
 els.hidePreviewBtn.addEventListener('click', () => {
@@ -572,6 +655,9 @@ async function boot() {
   }
   if (typeof data.toolCount === 'number') {
     els.toolCountLabel.textContent = String(data.toolCount);
+  }
+  if (data.model) {
+    els.metaModel.textContent = `${String(data.model).replace('gemini-', 'G').toUpperCase()} · EN-IN`;
   }
   connectWebSocket();
 }

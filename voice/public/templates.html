@@ -1,0 +1,957 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>PC Control · UI Direction Gallery</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Fixed gallery toolbar */
+    .picker {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 100;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 14px;
+      background: #141414;
+      color: #f4f4f4;
+      border-bottom: 1px solid #2c2c2c;
+      font-size: 12.5px;
+    }
+    .picker-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+    }
+    .picker-label {
+      color: #8b8b8b;
+      font-weight: 600;
+      margin-right: 4px;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+    .pbtn {
+      border: 1px solid #333;
+      background: #1f1f1f;
+      color: #d4d4d4;
+      padding: 6px 11px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .pbtn:hover { background: #2a2a2a; color: #fff; }
+    .pbtn.active { background: #fff; color: #111; border-color: #fff; font-weight: 600; }
+    .pbtn.state.active { background: #22c55e; color: #052e16; border-color: #22c55e; }
+    .pbtn.state[data-s="confirming"].active { background: #f59e0b; color: #271500; border-color: #f59e0b; }
+
+    .stage {
+      padding-top: 56px;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    .tpl { display: none; flex: 1; }
+    .tpl.active { display: flex; flex-direction: column; }
+
+    .wave { display: flex; align-items: center; justify-content: center; gap: 3px; }
+    .wave i {
+      display: block;
+      width: 3px;
+      border-radius: 99px;
+      transition: height 0.14s ease;
+    }
+
+    /* ============================================================
+       1. BRAUN / DIETER RAMS — Warm Industrial Hardware
+       ============================================================ */
+    .t-braun {
+      background: #EAE6DE;
+      color: #181714;
+      font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+    }
+    .t-braun .shell {
+      width: min(820px, calc(100% - 32px));
+      margin: 28px auto;
+      background: #F4F1EA;
+      border: 1px solid #CFCCC4;
+      border-radius: 6px;
+      padding: 22px;
+      box-shadow: 0 2px 0 #DDD9D0;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .t-braun .hdr {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid #D3CEC3;
+      padding-bottom: 12px;
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      font-weight: 700;
+    }
+    .t-braun .led-row { display: flex; align-items: center; gap: 8px; }
+    .t-braun .led {
+      width: 9px; height: 9px; border-radius: 50%;
+      background: #A8A295;
+    }
+    .t-braun[data-state="listening"] .led { background: #E24E1B; }
+    .t-braun[data-state="acting"] .led { background: #1D6E4A; }
+    .t-braun[data-state="confirming"] .led { background: #C98200; }
+
+    .t-braun .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12px; color: #5C574E; font-variant-numeric: tabular-nums; }
+    .t-braun .meter-box {
+      background: #1C1B18;
+      border-radius: 4px;
+      padding: 24px 20px;
+      color: #F4F1EA;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .t-braun .meter-top {
+      display: flex;
+      justify-content: space-between;
+      font-family: ui-monospace, monospace;
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      color: #9C968A;
+      text-transform: uppercase;
+    }
+    .t-braun .wave { height: 74px; gap: 4px; justify-content: space-between; }
+    .t-braun .wave i { width: 4px; background: #F4F1EA; border-radius: 1px; }
+    .t-braun .wave i.hot { background: #E24E1B; }
+    .t-braun .caption {
+      font-size: 16px;
+      line-height: 1.45;
+      color: #181714;
+      border-left: 3px solid #E24E1B;
+      padding-left: 12px;
+      min-height: 24px;
+    }
+    .t-braun .grid2 {
+      display: grid;
+      grid-template-columns: 1.2fr 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 680px) { .t-braun .grid2 { grid-template-columns: 1fr; } }
+    .t-braun .panel {
+      background: #FAF8F4;
+      border: 1px solid #D3CEC3;
+      border-radius: 4px;
+      padding: 12px 14px;
+      font-size: 13px;
+    }
+    .t-braun .ptitle {
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: #6B655B;
+      margin-bottom: 10px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid #E4E0D7;
+    }
+    .t-braun .logrow {
+      display: flex;
+      justify-content: space-between;
+      padding: 5px 0;
+      border-bottom: 1px solid #EFECE5;
+      font-family: ui-monospace, monospace;
+      font-size: 12px;
+    }
+    .t-braun .logrow:last-child { border-bottom: none; }
+    .t-braun .ok { color: #1D6E4A; font-weight: 700; }
+    .t-braun .confirm {
+      display: none;
+      background: #FFF6E0;
+      border: 1px solid #D99B26;
+      border-radius: 4px;
+      padding: 14px;
+    }
+    .t-braun[data-state="confirming"] .confirm { display: block; }
+    .t-braun .ctrl-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-top: 8px;
+      border-top: 1px solid #D3CEC3;
+    }
+    .t-braun .rec-key {
+      width: 58px; height: 58px;
+      border-radius: 50%;
+      border: 2px solid #181714;
+      background: #E24E1B;
+      color: #fff;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      cursor: pointer;
+    }
+    .t-braun .key {
+      border: 1px solid #BDB8AC;
+      background: #FAF8F4;
+      color: #181714;
+      border-radius: 4px;
+      padding: 9px 14px;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      cursor: pointer;
+    }
+    .t-braun .key.primary { background: #181714; color: #F4F1EA; border-color: #181714; }
+    .t-braun input {
+      flex: 1;
+      border: 1px solid #C8C3B8;
+      background: #FAF8F4;
+      padding: 10px 12px;
+      border-radius: 4px;
+      font-size: 13px;
+    }
+
+    /* ============================================================
+       2. LINEAR / RAYCAST — Flat Graphite Cockpit
+       ============================================================ */
+    .t-linear {
+      background: #0C0D0F;
+      color: #EDEDEE;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    .t-linear .shell {
+      width: min(920px, calc(100% - 28px));
+      margin: 22px auto;
+      background: #111317;
+      border: 1px solid #23262D;
+      border-radius: 10px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .t-linear .hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      border-bottom: 1px solid #202329;
+      font-size: 12.5px;
+    }
+    .t-linear .hdr-l { display: flex; align-items: center; gap: 10px; font-weight: 600; }
+    .t-linear .sdot { width: 7px; height: 7px; border-radius: 50%; background: #5B616E; }
+    .t-linear[data-state="listening"] .sdot { background: #2EA043; }
+    .t-linear[data-state="acting"] .sdot { background: #58A6FF; }
+    .t-linear[data-state="confirming"] .sdot { background: #D29922; }
+    .t-linear .meta { font-family: ui-monospace, monospace; font-size: 11.5px; color: #7C828E; display: flex; gap: 14px; }
+    .t-linear .cmd {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 14px 16px;
+      border-bottom: 1px solid #202329;
+      background: #14161B;
+    }
+    .t-linear .wave { height: 22px; gap: 2px; min-width: 72px; }
+    .t-linear .wave i { width: 2.5px; background: #EDEDEE; border-radius: 2px; }
+    .t-linear .cmd input {
+      flex: 1; background: none; border: none; color: #EDEDEE;
+      font-size: 14.5px; outline: none;
+    }
+    .t-linear .kbd {
+      font-family: ui-monospace, monospace;
+      font-size: 10.5px;
+      padding: 2px 6px;
+      border: 1px solid #2D313A;
+      border-radius: 4px;
+      color: #8A919E;
+      background: #1A1D24;
+    }
+    .t-linear .confirm {
+      display: none;
+      padding: 12px 16px;
+      background: #1E1A11;
+      border-bottom: 1px solid #4A3B14;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 13px;
+    }
+    .t-linear[data-state="confirming"] .confirm { display: flex; }
+    .t-linear .body {
+      display: grid;
+      grid-template-columns: 1.35fr 1fr;
+      min-height: 330px;
+    }
+    @media (max-width: 680px) { .t-linear .body { grid-template-columns: 1fr; } }
+    .t-linear .col { padding: 14px 16px; }
+    .t-linear .col + .col { border-left: 1px solid #202329; background: #0E1014; }
+    .t-linear .ch {
+      font-size: 11px; font-weight: 600; color: #7C828E;
+      text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 10px;
+    }
+    .t-linear .turn { padding: 7px 0; border-bottom: 1px solid #1B1E24; font-size: 13px; line-height: 1.45; }
+    .t-linear .turn b { font-size: 11px; color: #7C828E; display: inline-block; width: 46px; font-weight: 600; }
+    .t-linear .act {
+      display: grid; grid-template-columns: 1fr auto auto; gap: 10px;
+      padding: 6px 8px; border-radius: 5px; font-family: ui-monospace, monospace; font-size: 12px;
+    }
+    .t-linear .act:hover { background: #181B21; }
+    .t-linear .act .t { color: #7C828E; }
+    .t-linear .act .ok { color: #3FB950; }
+    .t-linear .ftr {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 9px 14px; border-top: 1px solid #202329; background: #0E1014;
+      font-size: 11.5px; color: #7C828E;
+    }
+    .t-linear .btn-sm {
+      border: 1px solid #2D313A; background: #1A1D24; color: #EDEDEE;
+      border-radius: 5px; padding: 5px 10px; font-size: 12px; cursor: pointer;
+    }
+    .t-linear .btn-sm.allow { background: #238636; border-color: #2EA043; }
+
+    /* ============================================================
+       3. NOTHING / TEENAGE ENGINEERING — Exposed Grid Field Unit
+       ============================================================ */
+    .t-nothing {
+      background: #000000;
+      color: #FFFFFF;
+      font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    }
+    .t-nothing .shell {
+      width: min(860px, calc(100% - 28px));
+      margin: 24px auto;
+      border: 1px solid #262626;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+    }
+    .t-nothing .cell {
+      border-right: 1px solid #262626;
+      border-bottom: 1px solid #262626;
+      padding: 14px;
+    }
+    .t-nothing .cell:nth-child(4n), .t-nothing .span4 { border-right: none; }
+    .t-nothing .span4 { grid-column: span 4; }
+    .t-nothing .span2 { grid-column: span 2; }
+    @media (max-width: 680px) {
+      .t-nothing .shell { grid-template-columns: repeat(2, 1fr); }
+      .t-nothing .span4 { grid-column: span 2; }
+      .t-nothing .cell:nth-child(2n) { border-right: none; }
+    }
+    .t-nothing .lbl { font-size: 10px; color: #6E6E6E; letter-spacing: 0.14em; margin-bottom: 6px; }
+    .t-nothing .val { font-size: 18px; letter-spacing: 0.04em; font-variant-numeric: tabular-nums; }
+    .t-nothing .red { color: #FF2B2B; }
+    .t-nothing .led-grid {
+      display: grid;
+      grid-template-columns: repeat(24, 1fr);
+      gap: 4px;
+      height: 76px;
+      align-items: end;
+      padding: 10px 0;
+    }
+    .t-nothing .col-bar { display: flex; flex-direction: column-reverse; gap: 3px; height: 100%; }
+    .t-nothing .col-bar span { display: block; width: 100%; height: 6px; background: #1E1E1E; }
+    .t-nothing .col-bar span.on { background: #FFFFFF; }
+    .t-nothing .col-bar span.peak { background: #FF2B2B; }
+    .t-nothing .big-line {
+      font-size: 20px;
+      line-height: 1.4;
+      letter-spacing: -0.01em;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    .t-nothing .confirm {
+      display: none;
+      background: #1B0909;
+      border-bottom: 1px solid #FF2B2B;
+      padding: 14px;
+      grid-column: 1 / -1;
+    }
+    .t-nothing[data-state="confirming"] .confirm { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .t-nothing .nbtn {
+      border: 1px solid #444;
+      background: #000;
+      color: #fff;
+      padding: 10px 16px;
+      font-family: ui-monospace, monospace;
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      cursor: pointer;
+    }
+    .t-nothing .nbtn.hot { background: #FF2B2B; border-color: #FF2B2B; color: #000; font-weight: 700; }
+
+    /* ============================================================
+       4. SWISS EDITORIAL — Warm Paper Typography-First
+       ============================================================ */
+    .t-swiss {
+      background: #FFFFFF;
+      color: #111111;
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+    }
+    .t-swiss .shell {
+      width: min(760px, calc(100% - 40px));
+      margin: 0 auto;
+      padding: 36px 0 44px;
+      display: flex;
+      flex-direction: column;
+      min-height: calc(100vh - 56px);
+    }
+    .t-swiss .hdr {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      padding-bottom: 18px;
+      border-bottom: 1px solid #111111;
+      font-size: 12px;
+    }
+    .t-swiss .brand { font-weight: 700; font-size: 15px; letter-spacing: -0.02em; }
+    .t-swiss .hdr-r { color: #666; font-variant-numeric: tabular-nums; display: flex; gap: 18px; }
+    .t-swiss .center {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 24px;
+      padding: 40px 0;
+    }
+    .t-swiss .eyebrow {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: #1D4ED8;
+    }
+    .t-swiss .headline {
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: clamp(28px, 5vw, 44px);
+      line-height: 1.18;
+      letter-spacing: -0.02em;
+      margin: 0;
+      font-weight: 400;
+      max-width: 18ch;
+    }
+    .t-swiss .reply {
+      font-size: 17px;
+      line-height: 1.55;
+      color: #4B5563;
+      max-width: 52ch;
+      margin: 0;
+    }
+    .t-swiss .line-wave {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      height: 28px;
+      width: 240px;
+    }
+    .t-swiss .line-wave i { display: block; width: 2px; background: #111; }
+    .t-swiss[data-state="listening"] .line-wave i { background: #1D4ED8; }
+    .t-swiss .confirm {
+      display: none;
+      border-top: 2px solid #111;
+      border-bottom: 1px solid #E5E7EB;
+      padding: 16px 0;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .t-swiss[data-state="confirming"] .confirm { display: flex; }
+    .t-swiss .ledger {
+      border-top: 1px solid #E5E5E0;
+      padding-top: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .t-swiss .lrow {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12.5px;
+      color: #555;
+      font-family: ui-monospace, monospace;
+    }
+    .t-swiss .ftr {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-top: 20px;
+      border-top: 1px solid #111111;
+      gap: 12px;
+    }
+    .t-swiss .sbtn {
+      border: 1px solid #111;
+      background: #fff;
+      color: #111;
+      padding: 10px 18px;
+      font-size: 13px;
+      font-weight: 600;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .t-swiss .sbtn.fill { background: #111; color: #fff; }
+    .t-swiss .sbtn.blue { background: #1D4ED8; border-color: #1D4ED8; color: #fff; }
+
+    /* ============================================================
+       5. APPLE VOICE MEMOS — Tactile Monochrome Recorder
+       ============================================================ */
+    .t-memos {
+      background: #0E0E10;
+      color: #FFFFFF;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+    }
+    .t-memos .shell {
+      width: min(560px, calc(100% - 24px));
+      margin: 24px auto;
+      background: #1A1A1D;
+      border: 1px solid #2C2C30;
+      border-radius: 26px;
+      padding: 22px 20px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .t-memos .top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 13px;
+      color: #98989D;
+    }
+    .t-memos .title {
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      margin: 0;
+    }
+    .t-memos .timer {
+      font-size: 36px;
+      font-weight: 300;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.02em;
+      text-align: center;
+      color: #F5F5F7;
+      margin-top: 6px;
+    }
+    .t-memos .tape {
+      position: relative;
+      height: 118px;
+      border-top: 1px solid #2E2E32;
+      border-bottom: 1px solid #2E2E32;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      overflow: hidden;
+    }
+    .t-memos .tape::after {
+      content: "";
+      position: absolute;
+      top: 0; bottom: 0; left: 50%;
+      width: 2px;
+      background: #0A84FF;
+    }
+    .t-memos .tape i {
+      display: block;
+      width: 3px;
+      background: #FF453A;
+      border-radius: 2px;
+      transition: height 0.12s ease;
+    }
+    .t-memos[data-state="idle"] .tape i { background: #5A5A60; }
+    .t-memos[data-state="acting"] .tape i { background: #0A84FF; }
+    .t-memos .transcript {
+      background: #141416;
+      border-radius: 14px;
+      padding: 12px 14px;
+      font-size: 14px;
+      line-height: 1.5;
+      color: #E5E5EA;
+    }
+    .t-memos .confirm {
+      display: none;
+      background: #2B2112;
+      border: 1px solid #FF9F0A;
+      border-radius: 14px;
+      padding: 14px;
+      font-size: 13px;
+    }
+    .t-memos[data-state="confirming"] .confirm { display: block; }
+    .t-memos .dock {
+      display: flex;
+      align-items: center;
+      justify-content: space-around;
+      padding-top: 6px;
+    }
+    .t-memos .mbtn {
+      width: 48px; height: 48px; border-radius: 50%;
+      border: none; background: #2C2C30; color: #fff;
+      font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .t-memos .record-outer {
+      width: 72px; height: 72px; border-radius: 50%;
+      border: 3px solid #EBEBF5;
+      display: flex; align-items: center; justify-content: center;
+      background: transparent; cursor: pointer;
+    }
+    .t-memos .record-inner {
+      width: 54px; height: 54px; border-radius: 50%;
+      background: #FF453A; transition: all 0.18s ease;
+    }
+    .t-memos[data-state="listening"] .record-inner {
+      width: 28px; height: 28px; border-radius: 6px;
+    }
+  </style>
+</head>
+<body>
+  <nav class="picker" aria-label="Template picker">
+    <div class="picker-group">
+      <span class="picker-label">Template</span>
+      <button class="pbtn active" data-t="braun">1. Braun</button>
+      <button class="pbtn" data-t="linear">2. Linear</button>
+      <button class="pbtn" data-t="nothing">3. Nothing / TE</button>
+      <button class="pbtn" data-t="swiss">4. Swiss Paper</button>
+      <button class="pbtn" data-t="memos">5. Voice Memos</button>
+    </div>
+    <div class="picker-group">
+      <span class="picker-label">State</span>
+      <button class="pbtn state" data-s="idle">Idle</button>
+      <button class="pbtn state active" data-s="listening">Listening</button>
+      <button class="pbtn state" data-s="acting">Working</button>
+      <button class="pbtn state" data-s="confirming">Approve</button>
+    </div>
+  </nav>
+
+  <main class="stage">
+    <!-- 1. BRAUN -->
+    <section class="tpl t-braun active" data-tpl="braun" data-state="listening">
+      <div class="shell">
+        <div class="hdr">
+          <div class="led-row"><span class="led"></span><span>PC Control · Audio Bridge</span></div>
+          <div class="mono">MODEL G4-LIVE · EN-IN · 12.4K TOK · $0.02</div>
+        </div>
+
+        <div class="meter-box">
+          <div class="meter-top">
+            <span class="js-state-label">LISTENING / 16 KHZ PCM</span>
+            <span>00:42.8</span>
+          </div>
+          <div class="wave js-wave" data-bars="36" data-max="64" data-hot="1"></div>
+        </div>
+
+        <div class="caption">"Open Telegram and check if there's any new message from Laura."</div>
+
+        <div class="confirm">
+          <div style="font-size:11px;font-weight:700;letter-spacing:.08em;color:#8A5A00;margin-bottom:6px">AUTHORIZATION REQUIRED · SHELL_EXEC</div>
+          <div class="mono" style="margin-bottom:10px;color:#181714">Get-Process | Sort-Object WorkingSet -Descending | Select -First 5</div>
+          <div style="display:flex;gap:8px">
+            <button class="key">Deny</button>
+            <button class="key primary">Allow once</button>
+          </div>
+        </div>
+
+        <div class="grid2">
+          <div class="panel">
+            <div class="ptitle">Transcript</div>
+            <div style="line-height:1.55">
+              <div><strong>You:</strong> Open Telegram and check Laura's chat.</div>
+              <div style="margin-top:8px;color:#4E4A42"><strong>PC:</strong> Telegram is open and focused. Showing the latest messages now.</div>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="ptitle">Action Log</div>
+            <div class="logrow"><span>app_launch</span><span class="ok">592 ms</span></div>
+            <div class="logrow"><span>window_list</span><span class="ok">2 ms</span></div>
+            <div class="logrow"><span>ui_inspect</span><span class="ok">87 ms</span></div>
+            <div class="logrow"><span>screen_capture</span><span class="ok">95 ms</span></div>
+          </div>
+        </div>
+
+        <div class="ctrl-bar">
+          <button class="key">Mute</button>
+          <input type="text" placeholder="Type command…" />
+          <button class="rec-key">TALK</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. LINEAR -->
+    <section class="tpl t-linear" data-tpl="linear" data-state="listening">
+      <div class="shell">
+        <div class="hdr">
+          <div class="hdr-l"><span class="sdot"></span>PC Control <span style="color:#5B616E;font-weight:400">/ Voice</span></div>
+          <div class="meta"><span>gemini-4-live</span><span>en-IN</span><span>12.4k tok · ~$0.02</span><span>Aoede</span></div>
+        </div>
+
+        <div class="cmd">
+          <div class="wave js-wave" data-bars="16" data-max="20"></div>
+          <input type="text" value="Open Telegram and check Laura's chat…" />
+          <span class="kbd">Space</span>
+          <span class="kbd">M Mute</span>
+          <span class="kbd">Esc</span>
+        </div>
+
+        <div class="confirm">
+          <div><strong style="color:#F0B72F">Confirm shell_exec:</strong> <code style="color:#EDEDEE">Get-Process | Select -First 5</code></div>
+          <div style="display:flex;gap:6px">
+            <button class="btn-sm">Deny</button>
+            <button class="btn-sm allow">Allow once</button>
+          </div>
+        </div>
+
+        <div class="body">
+          <div class="col">
+            <div class="ch">Session Feed</div>
+            <div class="turn"><b>You</b>Open Telegram and check if there's anything new from Laura.</div>
+            <div class="turn"><b>PC</b>Focused your existing Telegram window and opened the latest thread.</div>
+            <div class="turn"><b>You</b>Great, stay in that tab and scroll down a bit.</div>
+            <div class="turn"><b>PC</b>Scrolled down inside the current window.</div>
+          </div>
+          <div class="col">
+            <div class="ch">Tool Execution · 30 Ready</div>
+            <div class="act"><span>app_launch</span><span class="t">592ms</span><span class="ok">OK</span></div>
+            <div class="act"><span>window_list</span><span class="t">2ms</span><span class="ok">OK</span></div>
+            <div class="act"><span>ui_inspect</span><span class="t">87ms</span><span class="ok">OK</span></div>
+            <div class="act"><span>mouse_action</span><span class="t">136ms</span><span class="ok">OK</span></div>
+            <div class="act"><span>screen_capture</span><span class="t">95ms</span><span class="ok">OK</span></div>
+          </div>
+        </div>
+
+        <div class="ftr">
+          <span class="js-state-label">Listening · 40ms PCM chunks</span>
+          <span>127.0.0.1:8780 · stdio connected</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. NOTHING / TEENAGE ENGINEERING -->
+    <section class="tpl t-nothing" data-tpl="nothing" data-state="listening">
+      <div class="shell">
+        <div class="cell"><div class="lbl">01 / STATUS</div><div class="val red js-state-label">LISTENING</div></div>
+        <div class="cell"><div class="lbl">02 / MODEL</div><div class="val">G4-LIVE</div></div>
+        <div class="cell"><div class="lbl">03 / TOKENS</div><div class="val">12.4K</div></div>
+        <div class="cell"><div class="lbl">04 / EST COST</div><div class="val">$0.02</div></div>
+
+        <div class="cell span4">
+          <div class="lbl">INPUT SIGNAL · 16KHZ / 40MS</div>
+          <div class="led-grid js-led-grid"></div>
+        </div>
+
+        <div class="confirm">
+          <div><div class="lbl" style="color:#FF2B2B">APPROVAL / SHELL_EXEC</div><div>Get-Process | Select -First 5</div></div>
+          <div style="display:flex;gap:8px">
+            <button class="nbtn">[ DENY ]</button>
+            <button class="nbtn hot">[ ALLOW ]</button>
+          </div>
+        </div>
+
+        <div class="cell span2" style="min-height:170px">
+          <div class="lbl">LIVE TRANSCRIPT</div>
+          <div class="big-line">“Open Telegram and check if there’s anything new from Laura.”</div>
+        </div>
+        <div class="cell span2" style="border-right:none;min-height:170px;font-size:12px;line-height:1.9">
+          <div class="lbl">EXEC LOG</div>
+          <div>01 APP_LAUNCH <span style="color:#6E6E6E">····</span> 592MS</div>
+          <div>02 WINDOW_LIST <span style="color:#6E6E6E">···</span> 002MS</div>
+          <div>03 UI_INSPECT <span style="color:#6E6E6E">····</span> 087MS</div>
+          <div>04 SCREEN_CAP <span style="color:#6E6E6E">····</span> 095MS</div>
+        </div>
+
+        <div class="cell span4" style="display:flex;justify-content:space-between;align-items:center;border-bottom:none">
+          <div style="display:flex;gap:8px">
+            <button class="nbtn">MUTE</button>
+            <button class="nbtn hot">STOP</button>
+          </div>
+          <div class="lbl" style="margin:0">EN-IN · AOEDE · SAIRAM</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. SWISS EDITORIAL -->
+    <section class="tpl t-swiss" data-tpl="swiss" data-state="listening">
+      <div class="shell">
+        <div class="hdr">
+          <span class="brand">PC Control</span>
+          <div class="hdr-r"><span>gemini-4-live</span><span>12.4k tokens</span><span>~$0.02</span></div>
+        </div>
+
+        <div class="center">
+          <div class="eyebrow js-state-label">Listening</div>
+          <h2 class="headline">Open Telegram and check if there’s anything new from Laura.</h2>
+          <p class="reply">Telegram is open and focused on your screen. I’m checking the latest messages in the same window.</p>
+          <div class="line-wave wave js-wave" data-bars="34" data-max="26"></div>
+        </div>
+
+        <div class="confirm">
+          <div style="font-size:14px"><strong>Allow shell command?</strong> <code>Get-Process | Select -First 5</code></div>
+          <div style="display:flex;gap:8px">
+            <button class="sbtn">Deny</button>
+            <button class="sbtn blue">Allow once</button>
+          </div>
+        </div>
+
+        <div class="ledger">
+          <div class="lrow"><span>app_launch("Telegram")</span><span>592 ms</span></div>
+          <div class="lrow"><span>ui_inspect</span><span>87 ms</span></div>
+          <div class="lrow"><span>screen_capture</span><span>95 ms</span></div>
+        </div>
+
+        <div class="ftr">
+          <div style="display:flex;gap:8px">
+            <button class="sbtn">Mute</button>
+            <button class="sbtn fill">End session</button>
+          </div>
+          <span style="font-size:12px;color:#777">Aoede · en-IN</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. APPLE VOICE MEMOS -->
+    <section class="tpl t-memos" data-tpl="memos" data-state="listening">
+      <div class="shell">
+        <div class="top">
+          <span>PC Control · Live</span>
+          <span style="font-variant-numeric:tabular-nums">12.4k · ~$0.02</span>
+        </div>
+        <h2 class="title">Active Session</h2>
+        <div class="timer">00:42.8</div>
+        <div class="tape wave js-wave" data-bars="46" data-max="92"></div>
+
+        <div class="confirm">
+          <div style="color:#FF9F0A;font-weight:600;margin-bottom:4px">Allow shell_exec?</div>
+          <div style="font-family:ui-monospace,monospace;font-size:12px;margin-bottom:10px">Get-Process | Select -First 5</div>
+          <div style="display:flex;gap:8px">
+            <button class="mbtn" style="flex:1;border-radius:10px;height:38px">Deny</button>
+            <button class="mbtn" style="flex:1;border-radius:10px;height:38px;background:#30D158;color:#000">Allow once</button>
+          </div>
+        </div>
+
+        <div class="transcript">
+          <div style="color:#98989D;font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin-bottom:4px" class="js-state-label">Listening</div>
+          “Open Telegram and check if there’s anything new from Laura.”
+        </div>
+
+        <div class="dock">
+          <button class="mbtn">Mute</button>
+          <button class="record-outer" aria-label="Record or stop"><span class="record-inner"></span></button>
+          <button class="mbtn">Log</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const tplBtns = document.querySelectorAll('.pbtn[data-t]');
+    const stateBtns = document.querySelectorAll('.pbtn.state[data-s]');
+    const tpls = document.querySelectorAll('.tpl');
+    let currentState = 'listening';
+
+    // Build waveform bars
+    document.querySelectorAll('.js-wave').forEach((wrap) => {
+      const count = Number(wrap.dataset.bars || 24);
+      wrap.innerHTML = '';
+      for (let i = 0; i < count; i++) {
+        const bar = document.createElement('i');
+        bar.style.height = '6px';
+        wrap.appendChild(bar);
+      }
+    });
+
+    // Build Nothing LED grid
+    const ledGrid = document.querySelector('.js-led-grid');
+    const ledCols = [];
+    for (let c = 0; c < 24; c++) {
+      const col = document.createElement('div');
+      col.className = 'col-bar';
+      const cells = [];
+      for (let r = 0; r < 7; r++) {
+        const sp = document.createElement('span');
+        col.appendChild(sp);
+        cells.push(sp);
+      }
+      ledGrid.appendChild(col);
+      ledCols.push(cells);
+    }
+
+    const stateLabels = {
+      idle: 'IDLE',
+      listening: 'LISTENING',
+      acting: 'RUNNING TOOL',
+      confirming: 'APPROVAL NEEDED',
+    };
+
+    function applyState(s) {
+      currentState = s;
+      tpls.forEach((el) => {
+        el.dataset.state = s;
+        el.querySelectorAll('.js-state-label').forEach((lbl) => {
+          lbl.textContent = stateLabels[s];
+        });
+      });
+      stateBtns.forEach((b) => b.classList.toggle('active', b.dataset.s === s));
+    }
+
+    tplBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const name = btn.dataset.t;
+        tplBtns.forEach((b) => b.classList.toggle('active', b === btn));
+        tpls.forEach((t) => t.classList.toggle('active', t.dataset.tpl === name));
+      });
+    });
+
+    stateBtns.forEach((btn) => {
+      btn.addEventListener('click', () => applyState(btn.dataset.s));
+    });
+
+    // Animate waveforms smoothly
+    let phase = 0;
+    setInterval(() => {
+      phase += 0.35;
+      const active = currentState === 'listening' || currentState === 'acting';
+      const amp = currentState === 'acting' ? 0.85 : currentState === 'listening' ? 0.72 : 0.08;
+
+      document.querySelectorAll('.js-wave').forEach((wrap) => {
+        const maxH = Number(wrap.dataset.max || 40);
+        const isHot = wrap.dataset.hot === '1';
+        const bars = wrap.children;
+        for (let i = 0; i < bars.length; i++) {
+          const envelope = Math.sin((i / (bars.length - 1)) * Math.PI);
+          const n = active
+            ? (0.25 + 0.75 * Math.abs(Math.sin(phase + i * 0.42) * Math.cos(phase * 0.6 + i * 0.17))) * amp * (0.45 + 0.55 * envelope)
+            : 0.08 + 0.05 * Math.abs(Math.sin(phase * 0.4 + i * 0.3));
+          const h = Math.max(3, Math.round(n * maxH));
+          bars[i].style.height = `${h}px`;
+          if (isHot) bars[i].classList.toggle('hot', n > 0.48 && active);
+        }
+      });
+
+      ledCols.forEach((cells, c) => {
+        const v = active
+          ? Math.round((0.2 + 0.8 * Math.abs(Math.sin(phase * 0.9 + c * 0.4))) * amp * 7)
+          : (c % 4 === 0 ? 1 : 0);
+        cells.forEach((sp, r) => {
+          sp.classList.toggle('on', r < v && r < 6);
+          sp.classList.toggle('peak', r < v && r >= 5 && active);
+        });
+      });
+    }, 110);
+  </script>
+</body>
+</html>
