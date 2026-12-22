@@ -33,7 +33,7 @@ const MAX_TOOL_TEXT_CHARS = 12_000;
 const MAX_CAPTURE_WIDTH = 1280;
 const ROLLOVER_SCREENSHOT_THRESHOLD = 12;
 const ROLLOVER_TOKEN_THRESHOLD = 38_000;
-const SILENCE_DURATION_MS = Number.parseInt(process.env.VOICE_SILENCE_MS || '550', 10);
+const SILENCE_DURATION_MS = Number.parseInt(process.env.VOICE_SILENCE_MS || '420', 10);
 
 const ALLOWED_VOICES = new Set(['Aoede', 'Puck', 'Charon', 'Kore', 'Fenrir', 'Leda', 'Orus', 'Zephyr']);
 const BROWSER_RE = /\b(chrome|google chrome|brave|microsoft edge|msedge|edge|firefox|mozilla firefox|opera|vivaldi|arc)\b/i;
@@ -356,7 +356,7 @@ Voice & speed (ULTRA-CONCISE MODE):
 - ALWAYS listen, think, transcribe, and reply strictly in English (Latin script). Never switch to Hindi or Devanagari unless explicitly asked.
 - STRICT BREVITY: reply in 1 short sentence — under 12 words whenever possible. Examples: "Opened Chrome." / "Scrolled down." / "Done, sent the message." / "CPU 18%, 5.2 GB RAM used."
 - NEVER write essays, paragraphs, bullet lists, or repeat the user's question unless they explicitly ask you to explain in detail.
-- If input audio is unclear, faint, or sounds like background noise / cough / unrelated room chatter, DO NOT guess words or act on it — stay quiet or simply say "Didn't catch that."
+- If input audio sounds like faint background noise, a cough, or unrelated room chatter, ignore it instead of guessing words or acting on it.
 - Call tools IMMEDIATELY without pre-action narration ("Okay, I'm going to..."). Act first, then report briefly.
 - Never claim an action succeeded unless the tool returned success.
 
@@ -491,6 +491,7 @@ wss.on('connection', (ws) => {
   let repeatCount = 0;
   const inFlightCalls = new Set();
   const pendingConfirms = new Map();
+  let desktopQueue = Promise.resolve();
 
   function emitContextHealth() {
     sendJson(ws, {
@@ -590,7 +591,8 @@ wss.on('connection', (ws) => {
 
   async function listOpenWindowsQuick() {
     try {
-      const { formatted } = await callMcpSafe('window_list', { visible_only: true });
+      const { formatted } = await callMcpSafe('window_list', {});
+      if (formatted.isError) return [];
       return parseWindowListResult(formatted.response.result || '');
     } catch {
       return [];
@@ -771,7 +773,7 @@ wss.on('connection', (ws) => {
           const openWins = await listOpenWindowsQuick();
           const existing = findMatchingOpenWindow(openWins, rawTarget);
           if (existing?.handle) {
-            const foc = await callMcpSafe('window_manage', { window_handle: existing.handle, action: 'focus' });
+            const foc = await callMcpSafe('window_manage', { handle: existing.handle, action: 'focus' });
             if (!foc.formatted.isError) {
               rememberBrowser(existing);
               results.push(`focused existing "${existing.title}"`);
@@ -800,11 +802,12 @@ wss.on('connection', (ws) => {
       } else if (act.startsWith('window_')) {
         const wAct = act.replace('window_', '');
         const wArgs = { action: wAct };
-        if (s.handle) wArgs.window_handle = s.handle;
+        if (typeof s.handle === 'number') wArgs.handle = s.handle;
         else if (s.target) wArgs.title_contains = s.target;
         else if (['maximize', 'minimize', 'restore'].includes(wAct)) {
           const wins = await listOpenWindowsQuick();
-          if (wins[0]?.handle) wArgs.window_handle = wins[0].handle;
+          const active = wins.find((w) => w?.active) || wins[0];
+          if (typeof active?.handle === 'number') wArgs.handle = active.handle;
         }
         const r = await callMcpSafe('window_manage', wArgs);
         if (r.formatted.isError) {
@@ -815,16 +818,16 @@ wss.on('connection', (ws) => {
         }
         if (['focus', 'maximize', 'restore'].includes(wAct)) {
           const wins = await listOpenWindowsQuick();
-          const hit = wArgs.window_handle
-            ? wins.find((w) => w.handle === wArgs.window_handle)
-            : (wArgs.title_contains ? findMatchingOpenWindow(wins, wArgs.title_contains) : wins[0]);
+          const hit = typeof wArgs.handle === 'number'
+            ? wins.find((w) => w.handle === wArgs.handle)
+            : (wArgs.title_contains ? findMatchingOpenWindow(wins, wArgs.title_contains) : (wins.find((w) => w?.active) || wins[0]));
           if (hit) rememberBrowser(hit);
         }
         if (wAct === 'close' && activeBrowser && wArgs.title_contains &&
           activeBrowser.title.toLowerCase().includes(String(wArgs.title_contains).toLowerCase())) {
           activeBrowser = null;
         }
-        results.push(`${act}(${wArgs.title_contains || wArgs.window_handle || 'active'})`);
+        results.push(`${act}(${wArgs.title_contains || wArgs.handle || 'active'})`);
       } else {
         failedStep = `step ${i + 1}: unknown action "${act}"`;
         break;
@@ -874,7 +877,7 @@ wss.on('connection', (ws) => {
       const parts = [];
       let images = [];
       if (mode === 'windows' || mode === 'all') {
-        const w = await callMcpSafe('window_list', { visible_only: true });
+        const w = await callMcpSafe('window_list', {});
         parts.push(`Windows: ${w.formatted.response.result || '[]'}`);
       }
       if (mode === 'ui') {
@@ -918,9 +921,9 @@ wss.on('connection', (ws) => {
       if (act === 'write') return { formatted: (await callMcpSafe('fs_write', { path: args.path, content: args.content ?? '' })).formatted };
       if (act === 'edit') return { formatted: (await callMcpSafe('fs_edit', { path: args.path, old_text: args.old_text ?? '', new_text: args.new_text ?? '' })).formatted };
       if (act === 'list') return { formatted: (await callMcpSafe('fs_list', { path: args.path })).formatted };
-      if (act === 'search') return { formatted: (await callMcpSafe('fs_search', { path: args.path, pattern: args.pattern ?? '*' })).formatted };
+      if (act === 'search') return { formatted: (await callMcpSafe('fs_search', { root: args.path, file_glob: args.pattern ?? '*' })).formatted };
       const mArgs = { action: act, path: args.path };
-      if (args?.dest) mArgs.dest = args.dest;
+      if (args?.dest) mArgs.dest_path = args.dest;
       return { formatted: (await callMcpSafe('fs_manage', mArgs)).formatted };
     }
 
@@ -928,7 +931,19 @@ wss.on('connection', (ws) => {
       const act = String(args?.action || '').toLowerCase();
       if (act === 'info') return { formatted: (await callMcpSafe('system_info', {})).formatted };
       if (act === 'processes') return { formatted: (await callMcpSafe('process_list', {})).formatted };
-      if (act === 'kill') return { formatted: (await callMcpSafe('process_kill', args.pid ? { pid: args.pid } : { name: args.value })).formatted };
+      if (act === 'kill') {
+        let pid = Number.isInteger(args?.pid) ? args.pid : Number.parseInt(args?.pid, 10);
+        if (!Number.isFinite(pid) && args?.value) {
+          const pl = await callMcpSafe('process_list', { filter: String(args.value), limit: 5 });
+          const parsed = parseJsonSafe(pl.formatted.response.result || '');
+          const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.processes) ? parsed.processes : [];
+          if (list[0]?.pid) pid = Number(list[0].pid);
+        }
+        if (!Number.isFinite(pid)) {
+          return { formatted: { isError: true, response: { error: 'Numeric pid required (or matching process name not found).' }, images: [] } };
+        }
+        return { formatted: (await callMcpSafe('process_kill', { pid })).formatted };
+      }
       if (act === 'clipboard_get') {
         const text = await readClipboardTextSafe();
         return { formatted: { isError: false, response: { result: text ?? '' }, images: [] } };
@@ -1123,7 +1138,7 @@ wss.on('connection', (ws) => {
           realtimeInputConfig: {
             automaticActivityDetection: {
               startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
-              endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
+              endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
               prefixPaddingMs: 250,
               silenceDurationMs: SILENCE_DURATION_MS,
             },
@@ -1206,13 +1221,20 @@ wss.on('connection', (ws) => {
             }
 
             // Never await tools inside onmessage — keeps WebSocket audio flowing smoothly.
+            // Serialize desktop calls through desktopQueue so even split parallel calls run in order.
             if (message.toolCall?.functionCalls?.length) {
               for (const call of message.toolCall.functionCalls) {
                 const decl = LEAN_TOOLS.find((t) => t.name === call.name);
                 const isNonBlocking = decl?.behavior === 'NON_BLOCKING';
-                processToolCallAsync(call, isNonBlocking).catch((e) => {
-                  console.error('[voice] tool dispatch error:', e?.message || e);
-                });
+                if (call.name === 'desktop') {
+                  desktopQueue = desktopQueue
+                    .then(() => processToolCallAsync(call, isNonBlocking))
+                    .catch((e) => console.error('[voice] queued desktop error:', e?.message || e));
+                } else {
+                  processToolCallAsync(call, isNonBlocking).catch((e) => {
+                    console.error('[voice] tool dispatch error:', e?.message || e);
+                  });
+                }
               }
             }
           },

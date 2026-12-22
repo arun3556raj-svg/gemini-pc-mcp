@@ -134,15 +134,17 @@ async function loadStartApps() {
 function scoreEntry(entry, queryNorm) {
   if (!entry.norm || !queryNorm) return 0;
   const sourceBonus = entry.source === 'shortcut' ? 8 : entry.source === 'startapp' ? 5 : 2;
-  if (entry.norm === queryNorm) return 100 + sourceBonus;
+  const eCompact = entry.norm.replace(/\s+/g, '');
+  const qCompact = queryNorm.replace(/\s+/g, '');
+  if (entry.norm === queryNorm || (qCompact.length >= 2 && eCompact === qCompact)) return 100 + sourceBonus;
   // For 1-character app names (like "X"), only allow exact match so we don't match "x64 ...".
   if (queryNorm.length < 2) return 0;
   if (entry.norm.startsWith(queryNorm + ' ')) return 86 + sourceBonus;
-  if (entry.norm.startsWith(queryNorm)) return 76 + sourceBonus;
+  if (entry.norm.startsWith(queryNorm) || (qCompact.length >= 3 && eCompact.startsWith(qCompact))) return 76 + sourceBonus;
   const words = entry.norm.split(' ');
   if (words.includes(queryNorm)) return 68 + sourceBonus;
-  if (queryNorm.length >= 3 && entry.norm.includes(queryNorm)) return 52 + sourceBonus;
-  if (entry.norm.length >= 4 && queryNorm.includes(entry.norm)) return 40 + sourceBonus;
+  if (queryNorm.length >= 3 && (entry.norm.includes(queryNorm) || eCompact.includes(qCompact))) return 52 + sourceBonus;
+  if (entry.norm.length >= 4 && (queryNorm.includes(entry.norm) || qCompact.includes(eCompact))) return 40 + sourceBonus;
   return 0;
 }
 
@@ -301,10 +303,12 @@ export function findMatchingOpenWindow(windows, rawQuery) {
     const procNorm = normalize(win?.process_name || win?.process || '');
     for (const q of queries) {
       if (!q) continue;
-      if (procNorm && (procNorm === q || procNorm.startsWith(q))) {
+      const qCompact = q.replace(/\s+/g, '');
+      const titleCompact = titleNorm.replace(/\s+/g, '');
+      if (procNorm && (procNorm === q || procNorm.startsWith(q) || (procNorm.length >= 4 && qCompact.length >= 4 && qCompact.includes(procNorm)))) {
         return win;
       }
-      if (q.length >= 3 && titleNorm && (titleNorm === q || titleNorm.includes(q))) {
+      if (q.length >= 3 && titleNorm && (titleNorm === q || titleNorm.includes(q) || titleCompact.includes(qCompact))) {
         return win;
       }
     }
