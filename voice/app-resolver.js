@@ -103,7 +103,7 @@ async function loadStartApps() {
         '-Command',
         '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-StartApps | Select-Object Name, AppID | ConvertTo-Json -Compress',
       ],
-      { timeout: 15_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+      { timeout: 25_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
     );
     const trimmed = String(stdout || '').trim();
     if (!trimmed) return [];
@@ -148,6 +148,7 @@ function scoreEntry(entry, queryNorm) {
 export class WindowsAppResolver {
   constructor() {
     this.entries = [];
+    this.hasStartApps = false;
     this.lastIndexedAt = 0;
     this.refreshPromise = null;
   }
@@ -195,8 +196,9 @@ export class WindowsAppResolver {
         merged.push(e);
       }
       this.entries = merged;
+      this.hasStartApps = startApps.length > 0;
       this.lastIndexedAt = Date.now();
-      return merged.length;
+      return { total: merged.length, startApps: startApps.length };
     })();
     try {
       return await this.refreshPromise;
@@ -222,7 +224,7 @@ export class WindowsAppResolver {
       return { target: trimmed.replace(/^"(.*)"$/, '$1'), matchedName: path.basename(trimmed), source: 'path', score: 100 };
     }
 
-    if (forceRefresh || this.entries.length === 0) {
+    if (forceRefresh || this.entries.length === 0 || (process.platform === 'win32' && !this.hasStartApps)) {
       await this.refresh(true);
     }
 

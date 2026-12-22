@@ -364,8 +364,8 @@ if (TEST_RESOLVER_IDX !== -1) {
     console.error('Usage: node server.js --test-resolver <app1> <app2> ...');
     process.exit(1);
   }
-  const count = await appResolver.refresh(true);
-  console.log(`Indexed ${count} Windows apps/shortcuts.`);
+  const res = await appResolver.refresh(true);
+  console.log(`Indexed ${res.total} Windows apps/shortcuts (${res.startApps} Store/StartApps).`);
   for (const q of queries) {
     const res = await appResolver.resolve(q);
     console.log(`  "${q}" ->`, JSON.stringify(res));
@@ -750,6 +750,27 @@ wss.on('connection', (ws) => {
     }
   }
 
+  async function readClipboardTextSafe() {
+    try {
+      const clipRead = await callMcpSafe('clipboard_get', {});
+      if (clipRead.formatted.isError) return null;
+      const raw = clipRead.formatted.response.result;
+      if (typeof raw !== 'string') return null;
+      // clipboard_get returns JSON like {"text":"..."}; unwrap it so restoring never double-wraps JSON.
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && typeof parsed.text === 'string') {
+          return parsed.text;
+        }
+      } catch {
+        return raw;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   async function forwardImages(images) {
     for (const img of images || []) {
       sessionScreenshots += 1;
@@ -845,11 +866,7 @@ wss.on('connection', (ws) => {
 
         if (stillOpen) {
           rememberBrowserIfMatches(stillOpen);
-          let prevClip = null;
-          try {
-            const clipRead = await callMcpSafe('clipboard_get', {});
-            if (!clipRead.formatted.isError) prevClip = clipRead.formatted.response.result;
-          } catch {}
+          const prevClip = await readClipboardTextSafe();
           await callMcpSafe('clipboard_set', { text: rawTarget });
           const nav = await callMcpSafe('gui_batch', {
             actions: [
@@ -861,8 +878,8 @@ wss.on('connection', (ws) => {
             window_handle: stillOpen.handle,
             capture_after: true,
           });
-          if (prevClip != null) {
-            callMcpSafe('clipboard_set', { text: String(prevClip) }).catch(() => {});
+          if (prevClip !== null) {
+            callMcpSafe('clipboard_set', { text: prevClip }).catch(() => {});
           }
           if (!nav.formatted.isError) {
             return {
@@ -995,10 +1012,7 @@ wss.on('connection', (ws) => {
           hasStateAction = true;
           if (txt.length > 28 && !txt.includes('\r')) {
             if (prevClip === null) {
-              try {
-                const c = await callMcpSafe('clipboard_get', {});
-                if (!c.formatted.isError) prevClip = c.formatted.response.result;
-              } catch {}
+              prevClip = await readClipboardTextSafe();
             }
             const setRes = await callMcpSafe('clipboard_set', { text: txt });
             if (!setRes.formatted.isError) {
@@ -1043,10 +1057,27 @@ wss.on('connection', (ws) => {
       }
 
       const attempt = await callMcpSafe('gui_batch', bArgs);
-      if (usedPaste && prevClip != null) {
+      if (usedPaste && prevClip !== null) {
+        const restore = prevClip;
         setTimeout(() => {
-          callMcpSafe('clipboard_set', { text: String(prevClip) }).catch(() => {});
+          callMcpSafe('clipboard_set', { text: restore }).catch(() => {});
         }, 250);
+      }
+      const batchErr = String(attempt.formatted.response.error || '');
+      if (attempt.formatted.isError && /timed out starting UIA worker|UIA inspect timed out/i.test(batchErr)) {
+        const cap = await callMcpSafe('screen_capture', { max_width: MAX_CAPTURE_WIDTH });
+        if (!cap.formatted.isError && cap.formatted.images.length > 0) {
+          return {
+            formatted: {
+              isError: true,
+              response: {
+                error: `${batchErr}. Automatically captured a screenshot instead — use mouse_action with coord_space "screenshot" or keyboard shortcuts instead of ui_click while UIA is busy.`,
+              },
+              images: cap.formatted.images,
+            },
+            note: 'UIA timeout → attached screenshot fallback',
+          };
+        }
       }
       return {
         formatted: attempt.formatted,
@@ -1126,20 +1157,39 @@ wss.on('connection', (ws) => {
       return { formatted: attempt.formatted };
     }
 
-    // 7. Sanitize hallucinated UIA control_type values (e.g. "StandardIconButton") so ui_click matches by name.
-    if (toolName === 'ui_click' && args?.control_type) {
-      const ct = String(args.control_type).trim();
-      const matched = [...VALID_UIA_CONTROL_TYPES].find((v) => v.toLowerCase() === ct.toLowerCase());
-      const cleanedArgs = { ...args };
-      if (matched) {
-        cleanedArgs.control_type = matched;
-      } else {
-        delete cleanedArgs.control_type;
+    // 7. Sanitize hallucinated UIA control_type values (e.g. "StandardIconButton") and fall back to screenshot on UIA timeout.
+    if (toolName === 'ui_click') {
+      const cleanedArgs = { ...(args || {}) };
+      let unknownCt = '';
+      if (cleanedArgs.control_type) {
+        const ct = String(cleanedArgs.control_type).trim();
+        const matched = [...VALID_UIA_CONTROL_TYPES].find((v) => v.toLowerCase() === ct.toLowerCase());
+        if (matched) cleanedArgs.control_type = matched;
+        else {
+          delete cleanedArgs.control_type;
+          unknownCt = ct;
+        }
       }
       const attempt = await callMcpSafe(toolName, cleanedArgs);
+      const clickErr = String(attempt.formatted.response.error || '');
+      if (attempt.formatted.isError && /timed out starting UIA worker|UIA inspect timed out/i.test(clickErr)) {
+        const cap = await callMcpSafe('screen_capture', { max_width: MAX_CAPTURE_WIDTH });
+        if (!cap.formatted.isError && cap.formatted.images.length > 0) {
+          return {
+            formatted: {
+              isError: true,
+              response: {
+                error: `${clickErr}. Automatically captured a screenshot instead — use mouse_action with coord_space "screenshot" or keyboard shortcuts while UIA is busy.`,
+              },
+              images: cap.formatted.images,
+            },
+            note: 'UIA timeout → attached screenshot fallback',
+          };
+        }
+      }
       return {
         formatted: attempt.formatted,
-        note: matched ? undefined : `Ignored unknown control_type "${ct}"`,
+        note: unknownCt ? `Ignored unknown control_type "${unknownCt}"` : undefined,
       };
     }
 
@@ -1502,9 +1552,17 @@ try {
 }
 
 // Warm the Windows app index in the background so the very first voice app_launch is instant.
+// If Get-StartApps timed out under cold-boot CPU load, retry once 30s later.
 if (process.platform === 'win32') {
-  appResolver.refresh(true).then((n) => {
-    console.log(`[apps] Indexed ${n} Windows apps/shortcuts for smart app_launch`);
+  appResolver.refresh(true).then((res) => {
+    console.log(`[apps] Indexed ${res.total} Windows apps/shortcuts (${res.startApps} Store/StartApps)`);
+    if (res.startApps === 0) {
+      setTimeout(() => {
+        appResolver.refresh(true).then((r2) => {
+          console.log(`[apps] Retry indexed ${r2.total} Windows apps/shortcuts (${r2.startApps} Store/StartApps)`);
+        }).catch(() => {});
+      }, 30_000).unref();
+    }
   }).catch(() => {});
 }
 
