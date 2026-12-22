@@ -7,11 +7,12 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express from 'express';
 import { WebSocketServer } from 'ws';
-import { GoogleGenAI, Modality } from '@google/genai';
+import { GoogleGenAI, Modality, MediaResolution, FunctionResponseScheduling } from '@google/genai';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { WindowsAppResolver, findMatchingOpenWindow } from './app-resolver.js';
-import { AgentMemory, MEMORY_TOOL_DECLARATIONS } from './memory.js';
+import { AgentMemory } from './memory.js';
+import { LEAN_TOOLS, mapNormalizedCoord, matchInstantCommand } from './tools-schema.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -28,9 +29,14 @@ const DEFAULT_LANGUAGE = (process.env.VOICE_LANGUAGE || 'en-IN').trim();
 const MCP_PROFILE = process.env.MCP_PROFILE || 'full';
 const SESSION_COOKIE = 'gpc_voice_session';
 const CONFIRM_TIMEOUT_MS = 60_000;
-const MAX_TOOL_TEXT_CHARS = 16_000;
+const MAX_TOOL_TEXT_CHARS = 12_000;
+const MAX_CAPTURE_WIDTH = 1280;
+const ROLLOVER_SCREENSHOT_THRESHOLD = 12;
+const ROLLOVER_TOKEN_THRESHOLD = 38_000;
+const SILENCE_DURATION_MS = Number.parseInt(process.env.VOICE_SILENCE_MS || '280', 10);
 
 const ALLOWED_VOICES = new Set(['Aoede', 'Puck', 'Charon', 'Kore', 'Fenrir', 'Leda', 'Orus', 'Zephyr']);
+const BROWSER_RE = /\b(chrome|google chrome|brave|microsoft edge|msedge|edge|firefox|mozilla firefox|opera|vivaldi|arc)\b/i;
 
 function resolveMcpCommand() {
   if (process.env.MCP_COMMAND && fs.existsSync(process.env.MCP_COMMAND)) {
@@ -51,12 +57,11 @@ function resolveMcpCommand() {
 function getOrCreateAccessPin() {
   const fromEnv = (process.env.VOICE_ACCESS_PIN || '').trim();
   if (fromEnv) return { pin: fromEnv, generated: false };
-  const pin = String(crypto.randomInt(100000, 1000000));
-  return { pin, generated: true };
+  return { pin: String(crypto.randomInt(100000, 1000000)), generated: true };
 }
 
 const { pin: ACCESS_PIN, generated: PIN_GENERATED } = getOrCreateAccessPin();
-const sessions = new Map(); // token -> expiryMs
+const sessions = new Map();
 
 function normalizePin(raw) {
   return String(raw || '').replace(/[\s-]/g, '');
@@ -75,32 +80,26 @@ function parseCookies(cookieHeader) {
   for (const pair of cookieHeader.split(';')) {
     const idx = pair.indexOf('=');
     if (idx === -1) continue;
-    const key = pair.slice(0, idx).trim();
-    const val = pair.slice(idx + 1).trim();
-    out[key] = decodeURIComponent(val);
+    out[pair.slice(0, idx).trim()] = decodeURIComponent(pair.slice(idx + 1).trim());
   }
   return out;
 }
 
 function createSessionToken() {
   const token = crypto.randomBytes(32).toString('base64url');
-  const expiresAt = Date.now() + 1000 * 60 * 60 * 24 * 30; // 30 days
-  sessions.set(token, expiresAt);
+  sessions.set(token, Date.now() + 1000 * 60 * 60 * 24 * 30);
   return token;
 }
 
 function isRequestAuthenticated(req) {
   const authHeader = req.headers.authorization || '';
-  if (authHeader.toLowerCase().startsWith('bearer ')) {
-    const raw = authHeader.slice(7).trim();
-    if (verifyPin(raw)) return true;
+  if (authHeader.toLowerCase().startsWith('bearer ') && verifyPin(authHeader.slice(7).trim())) {
+    return true;
   }
-  const cookies = parseCookies(req.headers.cookie);
-  const tok = cookies[SESSION_COOKIE];
+  const tok = parseCookies(req.headers.cookie)[SESSION_COOKIE];
   if (!tok) return false;
   const exp = sessions.get(tok);
-  if (!exp) return false;
-  if (Date.now() > exp) {
+  if (!exp || Date.now() > exp) {
     sessions.delete(tok);
     return false;
   }
@@ -108,131 +107,13 @@ function isRequestAuthenticated(req) {
 }
 
 function isHttpsRequest(req) {
-  if (req.socket && req.socket.encrypted) return true;
-  const proto = (req.headers['x-forwarded-proto'] || '').toLowerCase();
-  return proto.includes('https');
-}
-
-function sanitizeSchema(node) {
-  if (!node || typeof node !== 'object') {
-    return { type: 'STRING' };
-  }
-
-  // Handle anyOf / oneOf by picking first non-null branch.
-  const union = Array.isArray(node.anyOf) ? node.anyOf : Array.isArray(node.oneOf) ? node.oneOf : null;
-  if (union && union.length > 0) {
-    const nonNull = union.find((branch) => branch && branch.type !== 'null');
-    const hasNull = union.some((branch) => branch && branch.type === 'null');
-    const merged = sanitizeSchema(nonNull || union[0]);
-    if (hasNull) merged.nullable = true;
-    if (node.description && !merged.description) merged.description = String(node.description);
-    return merged;
-  }
-
-  let rawType = node.type;
-  let nullable = Boolean(node.nullable);
-  if (Array.isArray(rawType)) {
-    nullable = nullable || rawType.includes('null');
-    rawType = rawType.find((t) => t !== 'null') || 'string';
-  }
-  if (!rawType) {
-    if (node.properties) rawType = 'object';
-    else if (node.items) rawType = 'array';
-    else if (node.enum) rawType = 'string';
-    else rawType = 'string';
-  }
-
-  const typeMap = {
-    object: 'OBJECT',
-    array: 'ARRAY',
-    string: 'STRING',
-    integer: 'INTEGER',
-    number: 'NUMBER',
-    boolean: 'BOOLEAN',
-  };
-  const mappedType = typeMap[String(rawType).toLowerCase()] || 'STRING';
-
-  const out = { type: mappedType };
-  if (node.description) out.description = String(node.description).slice(0, 512);
-  if (nullable) out.nullable = true;
-
-  if (Array.isArray(node.enum) && node.enum.length > 0 && mappedType === 'STRING') {
-    out.enum = node.enum.map((v) => String(v));
-  }
-
-  if (mappedType === 'ARRAY') {
-    out.items = node.items ? sanitizeSchema(node.items) : { type: 'STRING' };
-  }
-
-  if (mappedType === 'OBJECT') {
-    const props = {};
-    const srcProps = node.properties && typeof node.properties === 'object' ? node.properties : {};
-    for (const [k, v] of Object.entries(srcProps)) {
-      props[k] = sanitizeSchema(v);
-    }
-    out.properties = props;
-    if (Array.isArray(node.required)) {
-      const req = node.required.filter((r) => typeof r === 'string' && Object.hasOwn(props, r));
-      if (req.length > 0) out.required = req;
-    }
-  }
-
-  return out;
-}
-
-const GUARDED_DIRECT_TOOLS = new Set([
-  'shell_exec',
-  'shell_session_start',
-  'shell_session_send',
-  'process_kill',
-  'system_power',
-]);
-
-function checkRequiresConfirmation(toolName, args) {
-  const name = String(toolName || '').toLowerCase();
-  if (GUARDED_DIRECT_TOOLS.has(name)) {
-    return { needed: true, reason: getGuardReason(name, args) };
-  }
-  if (name === 'fs_manage') {
-    const action = String(args?.action || '').toLowerCase();
-    if (!action || action.includes('delete') || action.includes('remove') || action.includes('trash') || action === 'rm') {
-      return { needed: true, reason: 'Delete or remove file/folder' };
-    }
-  }
-  if (name === 'batch' && Array.isArray(args?.calls)) {
-    for (const call of args.calls) {
-      const subName = call?.tool || call?.name;
-      const subArgs = call?.args || call?.arguments || {};
-      const check = checkRequiresConfirmation(subName, subArgs);
-      if (check.needed) {
-        return { needed: true, reason: `Batch includes ${subName}: ${check.reason}` };
-      }
-    }
-  }
-  return { needed: false, reason: '' };
-}
-
-function getGuardReason(name, args) {
-  switch (name) {
-    case 'shell_exec':
-      return 'Run a shell command on your PC';
-    case 'shell_session_start':
-      return 'Open a persistent terminal session';
-    case 'shell_session_send':
-      return 'Send input to an interactive terminal';
-    case 'process_kill':
-      return `Terminate process ${args?.pid ?? args?.name ?? ''}`.trim();
-    case 'system_power':
-      return `System power action: ${args?.action || 'lock/sleep'}`;
-    default:
-      return 'Sensitive PC action';
-  }
+  if (req.socket?.encrypted) return true;
+  return String(req.headers['x-forwarded-proto'] || '').toLowerCase().includes('https');
 }
 
 function truncate(str, maxLen) {
   if (typeof str !== 'string') return '';
-  if (str.length <= maxLen) return str;
-  return str.slice(0, maxLen) + `\n...(truncated ${str.length - maxLen} chars)`;
+  return str.length <= maxLen ? str : `${str.slice(0, maxLen)}\n...(truncated ${str.length - maxLen} chars)`;
 }
 
 function summarizeArgs(args) {
@@ -243,28 +124,55 @@ function summarizeArgs(args) {
   }
 }
 
-function formatMcpResultForGemini(result) {
+function parseJsonSafe(str) {
+  try {
+    return JSON.parse(str);
+  } catch {
+    return null;
+  }
+}
+
+function isBrowserLike(win) {
+  return BROWSER_RE.test(`${win?.title || ''} ${win?.process_name || win?.process || ''}`);
+}
+
+function browserShortName(win) {
+  const s = `${win?.process_name || win?.process || ''} ${win?.title || ''}`;
+  const m = s.match(BROWSER_RE);
+  if (!m) return 'browser';
+  const raw = m[1].toLowerCase();
+  if (raw.includes('chrome')) return 'Chrome';
+  if (raw.includes('brave')) return 'Brave';
+  if (raw.includes('edge')) return 'Edge';
+  if (raw.includes('firefox')) return 'Firefox';
+  if (raw.includes('opera')) return 'Opera';
+  if (raw.includes('vivaldi')) return 'Vivaldi';
+  if (raw.includes('arc')) return 'Arc';
+  return 'browser';
+}
+
+function parseWindowListResult(str) {
+  const parsed = parseJsonSafe(str);
+  if (Array.isArray(parsed)) return parsed;
+  if (Array.isArray(parsed?.windows)) return parsed.windows;
+  return [];
+}
+
+function formatMcpResult(result) {
   const parts = Array.isArray(result?.content) ? result.content : [];
   const texts = [];
   const images = [];
-
   for (const part of parts) {
-    if (part?.type === 'text' && typeof part.text === 'string') {
-      texts.push(part.text);
-    } else if (part?.type === 'image' && typeof part.data === 'string') {
-      images.push({
-        mimeType: part.mimeType || 'image/jpeg',
-        data: part.data,
-      });
+    if (part?.type === 'text' && typeof part.text === 'string') texts.push(part.text);
+    else if (part?.type === 'image' && typeof part.data === 'string') {
+      images.push({ mimeType: part.mimeType || 'image/jpeg', data: part.data });
     }
   }
-
   let textBody = texts.join('\n').trim();
   if (!textBody && images.length > 0) {
-    textBody = `Captured ${images.length} image(s) from the PC screen. Inspect the attached image(s) directly.`;
+    textBody = `Captured ${images.length} screenshot(s). Inspect the attached image directly.`;
   }
   textBody = truncate(textBody || 'ok', MAX_TOOL_TEXT_CHARS);
-
   return {
     isError: Boolean(result?.isError),
     response: result?.isError ? { error: textBody } : { result: textBody },
@@ -272,13 +180,79 @@ function formatMcpResultForGemini(result) {
   };
 }
 
+// Modality-aware estimate using published Gemini Live Paid Tier rates (per 1M tokens).
+function estimateTurnCostUsd(usage) {
+  const inRates = { AUDIO: 3.0, IMAGE: 1.0, VIDEO: 1.0, TEXT: 0.75 };
+  const outRates = { AUDIO: 12.0, TEXT: 4.5 };
+  let cost = 0;
+
+  const inDetails = Array.isArray(usage.promptTokensDetails) ? usage.promptTokensDetails : [];
+  if (inDetails.length > 0) {
+    let detailed = 0;
+    for (const d of inDetails) {
+      const mod = String(d?.modality || 'AUDIO').toUpperCase();
+      const cnt = Number(d?.tokenCount || 0);
+      detailed += cnt;
+      cost += (cnt / 1_000_000) * (inRates[mod] ?? 3.0);
+    }
+    cost += (Math.max(0, Number(usage.promptTokenCount || 0) - detailed) / 1_000_000) * 0.75;
+  } else {
+    cost += (Number(usage.promptTokenCount || 0) / 1_000_000) * 3.0;
+  }
+
+  const outDetails = Array.isArray(usage.responseTokensDetails) ? usage.responseTokensDetails : [];
+  if (outDetails.length > 0) {
+    let detailed = 0;
+    for (const d of outDetails) {
+      const mod = String(d?.modality || 'AUDIO').toUpperCase();
+      const cnt = Number(d?.tokenCount || 0);
+      detailed += cnt;
+      cost += (cnt / 1_000_000) * (outRates[mod] ?? 12.0);
+    }
+    cost += (Math.max(0, Number(usage.responseTokenCount || 0) - detailed) / 1_000_000) * 4.5;
+  } else {
+    cost += (Number(usage.responseTokenCount || 0) / 1_000_000) * 12.0;
+  }
+
+  cost += (Number(usage.thoughtsTokenCount || 0) / 1_000_000) * 12.0;
+  return cost;
+}
+
+const GUARDED_RAW_TOOLS = new Set([
+  'shell_exec',
+  'shell_session_start',
+  'shell_session_send',
+  'process_kill',
+  'system_power',
+]);
+
+function checkRawConfirmation(toolName, args) {
+  const name = String(toolName || '').toLowerCase();
+  if (GUARDED_RAW_TOOLS.has(name)) {
+    return { needed: true, reason: `Sensitive action: ${name}` };
+  }
+  if (name === 'fs_manage') {
+    const action = String(args?.action || '').toLowerCase();
+    if (!action || action.includes('delete') || action.includes('remove') || action.includes('trash') || action === 'rm') {
+      return { needed: true, reason: 'Delete or remove file/folder' };
+    }
+  }
+  if (name === 'batch' && Array.isArray(args?.calls)) {
+    for (const c of args.calls) {
+      const check = checkRawConfirmation(c?.tool || c?.name, c?.args || c?.arguments || {});
+      if (check.needed) return { needed: true, reason: `Batch includes ${c?.tool || c?.name}` };
+    }
+  }
+  return { needed: false, reason: '' };
+}
+
 class McpBridge {
   constructor() {
     this.client = null;
     this.transport = null;
     this.tools = [];
-    this.functionDeclarations = [];
     this.command = resolveMcpCommand();
+    this.displayBounds = { x: 0, y: 0, width: 1920, height: 1080 };
   }
 
   async connect() {
@@ -294,24 +268,35 @@ class McpBridge {
         if (msg) console.error(`[mcp] ${msg}`);
       });
     }
-    this.client = new Client({
-      name: 'gemini-pc-mcp-voice',
-      version: '0.1.0',
-    });
+    this.client = new Client({ name: 'gemini-pc-mcp-voice', version: '0.2.0' });
     await this.client.connect(this.transport);
     const listed = await this.client.listTools();
     this.tools = listed.tools || [];
-    this.functionDeclarations = this.tools.map((t) => ({
-      name: t.name,
-      description: truncate(t.description || t.title || t.name, 1024),
-      parameters: sanitizeSchema(t.inputSchema),
-    }));
+    await this.refreshDisplayBounds();
+  }
+
+  async refreshDisplayBounds() {
+    try {
+      const res = await this.callTool('screen_info', {});
+      const text = res?.content?.find((p) => p?.type === 'text')?.text || '';
+      const info = parseJsonSafe(text);
+      const displays = Array.isArray(info?.displays) ? info.displays : Array.isArray(info) ? info : [];
+      const primary = displays.find((d) => d?.primary || d?.is_primary) || displays[0];
+      const w = Number(primary?.width || primary?.bounds?.width || info?.width || 0);
+      const h = Number(primary?.height || primary?.bounds?.height || info?.height || 0);
+      if (w > 100 && h > 100) {
+        this.displayBounds = {
+          x: Number(primary?.x ?? primary?.bounds?.x ?? 0),
+          y: Number(primary?.y ?? primary?.bounds?.y ?? 0),
+          width: w,
+          height: h,
+        };
+      }
+    } catch {}
   }
 
   async callTool(name, args) {
-    if (!this.client) {
-      await this.connect();
-    }
+    if (!this.client) await this.connect();
     return this.client.callTool({
       name,
       arguments: args && typeof args === 'object' ? args : {},
@@ -320,9 +305,7 @@ class McpBridge {
 
   async close() {
     if (this.client) {
-      try {
-        await this.client.close();
-      } catch {}
+      try { await this.client.close(); } catch {}
     }
     this.client = null;
     this.transport = null;
@@ -333,31 +316,6 @@ const mcp = new McpBridge();
 const appResolver = new WindowsAppResolver();
 const memory = new AgentMemory();
 
-const MAX_CAPTURE_WIDTH = 1280;
-const ROLLOVER_SCREENSHOT_THRESHOLD = 10;
-const ROLLOVER_TOKEN_THRESHOLD = 35_000;
-const BROWSER_RE = /\b(chrome|google chrome|brave|microsoft edge|msedge|edge|firefox|mozilla firefox|opera|vivaldi|arc)\b/i;
-
-function isBrowserLike(win) {
-  const s = `${win?.title || ''} ${win?.process_name || win?.process || ''}`;
-  return BROWSER_RE.test(s);
-}
-
-function parseWindowListResult(str) {
-  try {
-    const parsed = JSON.parse(str);
-    if (Array.isArray(parsed)) return parsed;
-    if (Array.isArray(parsed?.windows)) return parsed.windows;
-    return [];
-  } catch {
-    return [];
-  }
-}
-
-function getAllToolDeclarations() {
-  return [...mcp.functionDeclarations, ...MEMORY_TOOL_DECLARATIONS];
-}
-
 if (TEST_RESOLVER_IDX !== -1) {
   const queries = process.argv.slice(TEST_RESOLVER_IDX + 1);
   if (queries.length === 0) {
@@ -367,8 +325,7 @@ if (TEST_RESOLVER_IDX !== -1) {
   const res = await appResolver.refresh(true);
   console.log(`Indexed ${res.total} Windows apps/shortcuts (${res.startApps} Store/StartApps).`);
   for (const q of queries) {
-    const res = await appResolver.resolve(q);
-    console.log(`  "${q}" ->`, JSON.stringify(res));
+    console.log(`  "${q}" ->`, JSON.stringify(await appResolver.resolve(q)));
   }
   process.exit(0);
 }
@@ -377,12 +334,11 @@ if (CHECK_TOOLS_ONLY) {
   try {
     await mcp.connect();
     console.log(`Connected to MCP server: ${mcp.command} (profile=${MCP_PROFILE})`);
-    console.log(`Discovered ${mcp.functionDeclarations.length} tools:`);
-    for (const fn of mcp.functionDeclarations) {
-      const guarded = checkRequiresConfirmation(fn.name, {});
-      const tag = guarded.needed ? ' [CONFIRM]' : ' [AUTO]';
-      const propCount = Object.keys(fn.parameters?.properties || {}).length;
-      console.log(`  - ${fn.name}${tag} (${propCount} params)`);
+    console.log(`Underlying MCP tools: ${mcp.tools.length}`);
+    console.log(`Display bounds: ${mcp.displayBounds.width}x${mcp.displayBounds.height} @ (${mcp.displayBounds.x},${mcp.displayBounds.y})`);
+    console.log(`Lean Live API tools exposed to Gemini (${LEAN_TOOLS.length}):`);
+    for (const t of LEAN_TOOLS) {
+      console.log(`  - ${t.name} [${t.behavior || 'BLOCKING'}]`);
     }
     await mcp.close();
     process.exit(0);
@@ -393,6 +349,33 @@ if (CHECK_TOOLS_ONLY) {
   }
 }
 
+function buildSystemInstruction(handoffSummary = '') {
+  const base = `You are a fast, sharp, autonomous voice agent controlling the user's Windows PC.
+
+Voice & speed:
+- ALWAYS listen, think, transcribe, and reply strictly in English (Latin script). Never switch to Hindi or Devanagari unless explicitly asked.
+- Call tools IMMEDIATELY without pre-action narration ("Okay, I'm going to..."). Act first, then report briefly in 1 short sentence.
+- Never claim an action succeeded unless the tool returned success.
+
+Tool pipeline (use strictly):
+1. desktop(steps, capture_after): Use for ALL GUI sequences (click -> type -> enter, opening apps/URLs, window switching, scrolling, hotkeys). Keeping related steps inside ONE desktop() call guarantees exact order.
+   - Coordinates x and y are NORMALIZED 0..1000 (0,0 top-left, 500,500 center, 1000,1000 bottom-right). Never invent raw 1920px pixel numbers.
+   - Window & browser continuity: to return to an app/browser, use window_focus (NOT app). When navigating URLs while inside a browser, the bridge automatically stays inside your active browser via Ctrl+L instead of switching to the OS default browser.
+   - Never pass a person's name or chat title to action="app" — open the messaging app first, then search inside it.
+   - Never click a hidden submenu item (like "Switch account") before opening its parent menu and observing the new screenshot.
+   - For ui_click, use SHORT visible labels (e.g. "Home", "Like", "Search"), never full tab titles with notification counts like "(1) Home / X".
+2. observe(mode): Read-only inspection ("screen", "windows", "ui", "all").
+3. shell / files / system: High-level tools. Sensitive actions (shell, delete, kill, power) pause automatically for user confirmation.
+4. Verification & loop avoidance:
+   - After desktop() runs, inspect the fresh screenshot. If the screen did not change, DO NOT repeat the exact same click — switch strategy (keyboard shortcut Ctrl+F / Ctrl+L / Tab / Enter, observe("ui"), or adjusted normalized coordinates).
+5. Long-term memory:
+   - Use memory(action="save") whenever the user states a preference or you discover a reusable workflow/URL/shortcut. Never store passwords, API keys, or private messages.`;
+
+  const memBlock = memory.formatForPrompt();
+  const handoffBlock = handoffSummary ? `\n\nActive continuity handoff:\n${handoffSummary}` : '';
+  return `${base}${memBlock}${handoffBlock}`;
+}
+
 const VALID_UIA_CONTROL_TYPES = new Set([
   'Button', 'Edit', 'ComboBox', 'CheckBox', 'RadioButton', 'MenuItem', 'TabItem',
   'Hyperlink', 'ListItem', 'TreeItem', 'Slider', 'SplitButton', 'DataItem',
@@ -401,144 +384,39 @@ const VALID_UIA_CONTROL_TYPES = new Set([
   'Table', 'DataGrid', 'Calendar', 'ProgressBar', 'Spinner', 'Custom',
 ]);
 
-// Order parallel GUI tool calls sent in the same model batch:
-// focus/click -> type -> press enter/hotkey -> inspect/capture.
-function guiCallOrderRank(call) {
-  const name = String(call?.name || '').toLowerCase();
-  const action = String(call?.args?.action || '').toLowerCase();
-  if (name === 'window_manage' && action === 'focus') return 1;
-  if (name === 'ui_click') return 2;
-  if (name === 'mouse_action' && (action === 'click' || action === 'double_click' || action === 'right_click' || action === 'move')) return 2;
-  if (name === 'keyboard_action' && action === 'type_text') return 3;
-  if (name === 'keyboard_action' && (action === 'key_press' || action === 'hotkey')) return 4;
-  if (name === 'screen_capture' || name === 'ui_inspect') return 5;
-  return 3;
-}
-
-function orderToolCallsSafely(calls) {
-  if (!Array.isArray(calls) || calls.length <= 1) return calls || [];
-  // Only reorder if the batch actually mixes click + keyboard input.
-  const hasClick = calls.some((c) => guiCallOrderRank(c) === 2);
-  const hasKey = calls.some((c) => guiCallOrderRank(c) === 3 || guiCallOrderRank(c) === 4);
-  if (!hasClick || !hasKey) return calls;
-  return calls
-    .map((call, idx) => ({ call, idx, rank: guiCallOrderRank(call) }))
-    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx))
-    .map((item) => item.call);
-}
-
-// Modality-aware estimate using published Gemini Live Paid Tier rates (per 1M tokens).
-function estimateTurnCostUsd(usage) {
-  const inRates = { AUDIO: 3.0, IMAGE: 1.0, VIDEO: 1.0, TEXT: 0.75 };
-  const outRates = { AUDIO: 12.0, TEXT: 4.5 };
-
-  let cost = 0;
-  const inDetails = Array.isArray(usage.promptTokensDetails) ? usage.promptTokensDetails : [];
-  if (inDetails.length > 0) {
-    let detailedIn = 0;
-    for (const d of inDetails) {
-      const mod = String(d?.modality || 'AUDIO').toUpperCase();
-      const count = Number(d?.tokenCount || 0);
-      detailedIn += count;
-      cost += (count / 1_000_000) * (inRates[mod] ?? 3.0);
-    }
-    const remainderIn = Math.max(0, Number(usage.promptTokenCount || 0) - detailedIn);
-    cost += (remainderIn / 1_000_000) * 0.75;
-  } else {
-    cost += (Number(usage.promptTokenCount || 0) / 1_000_000) * 3.0;
-  }
-
-  const outDetails = Array.isArray(usage.responseTokensDetails) ? usage.responseTokensDetails : [];
-  if (outDetails.length > 0) {
-    let detailedOut = 0;
-    for (const d of outDetails) {
-      const mod = String(d?.modality || 'AUDIO').toUpperCase();
-      const count = Number(d?.tokenCount || 0);
-      detailedOut += count;
-      cost += (count / 1_000_000) * (outRates[mod] ?? 12.0);
-    }
-    const remainderOut = Math.max(0, Number(usage.responseTokenCount || 0) - detailedOut);
-    cost += (remainderOut / 1_000_000) * 4.5;
-  } else {
-    cost += (Number(usage.responseTokenCount || 0) / 1_000_000) * 12.0;
-  }
-
-  // Thinking tokens are billed at output rate.
-  cost += (Number(usage.thoughtsTokenCount || 0) / 1_000_000) * 12.0;
-  return cost;
-}
-
-function buildSystemInstruction(handoffSummary = '') {
-  const base = `You are a concise, intelligent, natural voice agent controlling the user's Windows PC through the attached tools.
-
-Style & voice:
-- ALWAYS listen, think, transcribe, and reply strictly in English (Latin script). Never switch to Hindi, Devanagari, or any other language unless the user explicitly asks.
-- Speak naturally and briefly — 1 to 2 short sentences suited for live voice, no markdown, no long lists unless asked.
-- Never claim an action succeeded unless the tool returned success.
-
-Core agent workflow (Observe -> Plan -> Act -> Verify):
-1. Window & browser continuity (critical):
-   - When asked to return to an app or browser (e.g. "come back to Chrome"), call window_list and focus the EXISTING window with window_manage — never launch a fresh copy if one is already open.
-   - When you are already working in a browser, navigate URLs INSIDE that same active browser window (focus -> Ctrl+L -> type URL -> Enter) instead of calling app_launch on a URL (which Windows sends to the OS default browser and breaks continuity). The bridge also enforces this automatically when it knows your active browser.
-   - To open an app by name, call app_launch once with the plain app name. NEVER pass a person's name or chat title to app_launch — open the messaging app first, then search inside it.
-   - If app_launch cannot find an app, do NOT retry spelling variants. Decide if it is a web service you know and open its URL inside the current browser (or ask briefly).
-2. Closed-loop visual verification:
-   - Never click a sub-menu item (like "Switch account" or a dropdown option) before opening its parent menu and observing the fresh screenshot.
-   - Always treat pixel coordinates as matching the latest screen_capture (coord_space "screenshot").
-   - After clicking/typing via gui_batch, inspect the returned post-action screenshot before deciding the next step. If the screen did not change, DO NOT repeat the exact same click or re-type the same text — diagnose focus, window, or switch to keyboard navigation (Ctrl+F, Tab, Enter, Ctrl+L) or ui_inspect.
-   - Prefer ui_inspect / ui_click with SHORT labels (omit control_type unless you are sure it is a standard Windows UIA type like Button, Edit, ListItem, TabItem, Hyperlink, MenuItem).
-3. Multi-step efficiency:
-   - Use gui_batch for click -> type -> enter inside the current window/tab.
-   - Combine independent read-only checks with batch_read.
-   - For sensitive actions (shell commands, deleting files/folders, killing processes, sleep/lock/power), call the tool normally — the app asks the user for confirmation. If denied, acknowledge briefly and move on.
-4. Learning patterns across sessions:
-   - When you discover a reusable user preference, browser habit, app URL, or shortcut that works reliably, call memory_save concisely so future sessions remember it automatically. Never store passwords, API keys, tokens, or private message contents.`;
-
-  const memBlock = memory.formatForPrompt();
-  const handoffBlock = handoffSummary ? `\n\nActive session continuity handoff:\n${handoffSummary}` : '';
-  return `${base}${memBlock}${handoffBlock}`;
-}
-
 const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '64kb' }));
 
-// Public login endpoint (PIN-gated with 500ms failure delay)
 app.post('/api/login', async (req, res) => {
-  const provided = req.body?.pin ?? '';
-  if (!verifyPin(provided)) {
+  if (!verifyPin(req.body?.pin ?? '')) {
     await new Promise((r) => setTimeout(r, 500));
     res.status(401).json({ ok: false, error: 'Incorrect PIN' });
     return;
   }
   const token = createSessionToken();
-  const cookieParts = [
+  const parts = [
     `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
     'SameSite=Lax',
     `Max-Age=${60 * 60 * 24 * 30}`,
   ];
-  if (isHttpsRequest(req)) cookieParts.push('Secure');
-  res.setHeader('Set-Cookie', cookieParts.join('; '));
+  if (isHttpsRequest(req)) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
   res.json({ ok: true });
 });
 
 app.post('/api/logout', (req, res) => {
-  const cookies = parseCookies(req.headers.cookie);
-  const tok = cookies[SESSION_COOKIE];
+  const tok = parseCookies(req.headers.cookie)[SESSION_COOKIE];
   if (tok) sessions.delete(tok);
   res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
   res.json({ ok: true });
 });
 
 app.get('/api/status', (req, res) => {
-  const authed = isRequestAuthenticated(req);
-  if (!authed) {
-    res.json({
-      authenticated: false,
-      apiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
-    });
+  if (!isRequestAuthenticated(req)) {
+    res.json({ authenticated: false, apiKeyConfigured: Boolean(process.env.GEMINI_API_KEY) });
     return;
   }
   res.json({
@@ -547,19 +425,24 @@ app.get('/api/status', (req, res) => {
     model: DEFAULT_MODEL,
     voice: DEFAULT_VOICE,
     voices: Array.from(ALLOWED_VOICES),
-    toolCount: getAllToolDeclarations().length,
+    toolCount: mcp.tools.length,
+    exposedToolCount: LEAN_TOOLS.length,
     memoryCount: memory.list().length,
     profile: MCP_PROFILE,
   });
 });
 
 app.get('/healthz', (_req, res) => {
-  res.json({ ok: true, tools: mcp.functionDeclarations.length, apiKeyConfigured: Boolean(process.env.GEMINI_API_KEY) });
+  res.json({
+    ok: true,
+    tools: mcp.tools.length,
+    exposedTools: LEAN_TOOLS.length,
+    memoryCount: memory.list().length,
+    apiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
+  });
 });
 
 app.use(express.static(path.join(__dirname, 'public')));
-
-// Express 5 fallback for SPA root
 app.use((req, res, next) => {
   if (req.method === 'GET' && (req.path === '/' || req.path === '/index.html')) {
     res.sendFile(path.join(__dirname, 'public', 'index.html'));
@@ -572,8 +455,7 @@ const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true });
 
 server.on('upgrade', (req, socket, head) => {
-  const reqPath = (req.url || '').split('?')[0];
-  if (reqPath !== '/ws') {
+  if ((req.url || '').split('?')[0] !== '/ws') {
     socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
     socket.destroy();
     return;
@@ -583,15 +465,11 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy();
     return;
   }
-  wss.handleUpgrade(req, socket, head, (ws) => {
-    wss.emit('connection', ws, req);
-  });
+  wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
 });
 
 function sendJson(ws, payload) {
-  if (ws.readyState === ws.OPEN) {
-    ws.send(JSON.stringify(payload));
-  }
+  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(payload));
 }
 
 wss.on('connection', (ws) => {
@@ -599,26 +477,25 @@ wss.on('connection', (ws) => {
   let closed = false;
   let sessionActive = false;
   let currentVoice = DEFAULT_VOICE;
+  let resumptionHandle = null;
   let sessionUsage = { input: 0, output: 0, thoughts: 0, total: 0, turns: 0, estCostUsd: 0 };
   let sessionScreenshots = 0;
   let sessionToolCalls = 0;
-  let activeBrowser = null; // { handle, title, process }
-  let lastCaptureTs = 0;
-  let recentActions = []; // rolling concise summary for rollover handoff
+  let activeBrowser = null; // { handle, title, name }
+  let browserCounts = {};   // auto-learn preferred browser
+  let recentActions = [];
   let lastActionKey = '';
   let repeatCount = 0;
-  const pendingConfirms = new Map(); // confirmId -> { resolve, timer, tool }
+  const inFlightCalls = new Set();
+  const pendingConfirms = new Map();
 
   function emitContextHealth() {
-    const needsRollover =
-      sessionScreenshots >= ROLLOVER_SCREENSHOT_THRESHOLD ||
-      sessionUsage.total >= ROLLOVER_TOKEN_THRESHOLD;
     sendJson(ws, {
       type: 'context_health',
       screenshots: sessionScreenshots,
       toolCalls: sessionToolCalls,
       tokens: sessionUsage.total,
-      needsRollover,
+      needsRollover: sessionScreenshots >= ROLLOVER_SCREENSHOT_THRESHOLD || sessionUsage.total >= ROLLOVER_TOKEN_THRESHOLD,
     });
   }
 
@@ -630,30 +507,13 @@ wss.on('connection', (ws) => {
   function buildHandoffSummary() {
     const lines = [];
     if (activeBrowser?.title) {
-      lines.push(`- Active browser window: "${activeBrowser.title}" (handle ${activeBrowser.handle}). Stay inside this browser for URLs.`);
+      lines.push(`- Active browser: ${activeBrowser.name} ("${activeBrowser.title}", handle ${activeBrowser.handle}). Stay inside it for URLs.`);
     }
     if (recentActions.length > 0) {
       lines.push('- Recent completed steps:');
       for (const a of recentActions) lines.push(`  * ${a}`);
     }
     return lines.join('\n');
-  }
-
-  function actionFingerprint(toolName, args) {
-    if (toolName === 'mouse_action') {
-      return `mouse:${args?.action}:${args?.x},${args?.y}`;
-    }
-    if (toolName === 'gui_batch' && Array.isArray(args?.actions) && args.actions.length > 0) {
-      const first = args.actions[0];
-      return `batch:${first?.type}:${first?.x ?? ''},${first?.y ?? ''}:${String(first?.name || first?.text || '').slice(0, 40)}`;
-    }
-    if (toolName === 'ui_click') {
-      return `uiclick:${args?.name || ''}`;
-    }
-    if (toolName === 'app_launch') {
-      return `launch:${String(args?.target || '').toLowerCase()}`;
-    }
-    return `${toolName}:${JSON.stringify(args || {}).slice(0, 80)}`;
   }
 
   function resetUsage() {
@@ -674,19 +534,17 @@ wss.on('connection', (ws) => {
     }
   }
 
-  async function stopLiveSession(notify = true) {
+  async function stopLiveSession(notify = true, clearResume = true) {
     sessionActive = false;
+    if (clearResume) resumptionHandle = null;
     clearPendingConfirms('Session stopped');
+    inFlightCalls.clear();
     const prev = liveSession;
     liveSession = null;
     if (prev) {
-      try {
-        prev.close();
-      } catch {}
+      try { prev.close(); } catch {}
     }
-    if (notify) {
-      sendJson(ws, { type: 'state', state: 'idle' });
-    }
+    if (notify) sendJson(ws, { type: 'state', state: 'idle' });
   }
 
   function requestUserConfirmation(tool, args, reason) {
@@ -695,7 +553,7 @@ wss.on('connection', (ws) => {
       const timer = setTimeout(() => {
         pendingConfirms.delete(id);
         sendJson(ws, { type: 'confirm_resolved', id, allowed: false, reason: 'Timed out after 60s' });
-        resolve({ allowed: false, reason: 'Confirmation timed out after 60 seconds' });
+        resolve({ allowed: false, reason: 'Confirmation timed out after 60s' });
       }, CONFIRM_TIMEOUT_MS);
 
       pendingConfirms.set(id, {
@@ -704,25 +562,24 @@ wss.on('connection', (ws) => {
         resolve: (allowed, note) => resolve({ allowed, reason: note }),
       });
 
-      sendJson(ws, {
-        type: 'confirm_request',
-        id,
-        tool,
-        reason,
-        args: args ?? {},
-        argsPretty: summarizeArgs(args),
-      });
+      sendJson(ws, { type: 'confirm_request', id, tool, reason, args: args ?? {}, argsPretty: summarizeArgs(args) });
     });
   }
 
   async function callMcpSafe(name, args) {
-    const rawResult = await mcp.callTool(name, args);
-    return { rawResult, formatted: formatMcpResultForGemini(rawResult) };
+    const raw = await mcp.callTool(name, args);
+    return { raw, formatted: formatMcpResult(raw) };
   }
 
-  function parseJsonSafe(str) {
+  async function readClipboardTextSafe() {
     try {
-      return JSON.parse(str);
+      const res = await callMcpSafe('clipboard_get', {});
+      if (res.formatted.isError) return null;
+      const raw = res.formatted.response.result;
+      if (typeof raw !== 'string') return null;
+      const parsed = parseJsonSafe(raw);
+      if (parsed && typeof parsed === 'object' && typeof parsed.text === 'string') return parsed.text;
+      return raw.startsWith('{') ? null : raw;
     } catch {
       return null;
     }
@@ -731,528 +588,448 @@ wss.on('connection', (ws) => {
   async function listOpenWindowsQuick() {
     try {
       const { formatted } = await callMcpSafe('window_list', { visible_only: true });
-      const parsed = parseJsonSafe(formatted.response.result || '');
-      if (Array.isArray(parsed)) return parsed;
-      if (Array.isArray(parsed?.windows)) return parsed.windows;
-      return [];
+      return parseWindowListResult(formatted.response.result || '');
     } catch {
       return [];
     }
   }
 
-  function rememberBrowserIfMatches(win) {
-    if (win && win.handle && isBrowserLike(win)) {
-      activeBrowser = {
-        handle: win.handle,
-        title: String(win.title || ''),
-        process: String(win.process_name || win.process || ''),
-      };
+  function rememberBrowser(win) {
+    if (!win?.handle || !isBrowserLike(win)) return;
+    const name = browserShortName(win);
+    activeBrowser = { handle: win.handle, title: String(win.title || ''), name };
+    // Auto-learn user's preferred browser once used across 2+ distinct actions.
+    browserCounts[name] = (browserCounts[name] || 0) + 1;
+    if (browserCounts[name] === 2) {
+      memory.save(
+        'preferred_browser',
+        `User actively works in ${name}. Keep URL navigation inside ${name} instead of switching to the OS default browser.`,
+        'browser',
+      );
     }
   }
 
-  async function readClipboardTextSafe() {
+  function autoLearnUrl(rawUrl) {
     try {
-      const clipRead = await callMcpSafe('clipboard_get', {});
-      if (clipRead.formatted.isError) return null;
-      const raw = clipRead.formatted.response.result;
-      if (typeof raw !== 'string') return null;
-      // clipboard_get returns JSON like {"text":"..."}; unwrap it so restoring never double-wraps JSON.
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object' && typeof parsed.text === 'string') {
-          return parsed.text;
-        }
-      } catch {
-        return raw;
+      const u = new URL(rawUrl);
+      if (!/^https?:$/i.test(u.protocol)) return;
+      const host = u.hostname.replace(/^www\./i, '');
+      // Skip search engine queries; remember direct web app hosts cleanly.
+      if (!host || /google\.com$/i.test(host) && u.pathname === '/search') return;
+      const key = `url_${host.replace(/[^a-z0-9]/gi, '_')}`;
+      if (!Object.hasOwn(memory.entries, key)) {
+        memory.save(key, `${host} is at ${u.origin}${u.pathname === '/' ? '' : u.pathname}`, 'url');
       }
-      return null;
-    } catch {
-      return null;
-    }
+    } catch {}
   }
 
   async function forwardImages(images) {
     for (const img of images || []) {
       sessionScreenshots += 1;
-      lastCaptureTs = Date.now();
-      sendJson(ws, {
-        type: 'screen_preview',
-        mimeType: img.mimeType,
-        data: img.data,
-      });
+      sendJson(ws, { type: 'screen_preview', mimeType: img.mimeType, data: img.data });
       emitContextHealth();
       if (liveSession && sessionActive) {
         try {
-          await liveSession.sendRealtimeInput({
-            video: {
-              mimeType: img.mimeType,
-              data: img.data,
-            },
-          });
+          await liveSession.sendRealtimeInput({ video: { mimeType: img.mimeType, data: img.data } });
         } catch {
           try {
-            await liveSession.sendRealtimeInput({
-              media: {
-                mimeType: img.mimeType,
-                data: img.data,
-              },
-            });
-          } catch (imgErr) {
-            console.error('[voice] Failed sending image to Live API:', imgErr?.message || imgErr);
-          }
+            await liveSession.sendRealtimeInput({ media: { mimeType: img.mimeType, data: img.data } });
+          } catch {}
         }
       }
     }
   }
 
-  async function executeWithSmartPipeline(toolName, args) {
-    // 0. Local self-learning memory tools (no MCP roundtrip).
-    if (toolName === 'memory_save') {
-      const saved = memory.save(args?.key, args?.note, args?.category);
-      return {
-        formatted: {
-          isError: !saved.ok,
-          response: saved.ok ? { result: `Saved pattern "${saved.saved.key}".` } : { error: saved.error },
-          images: [],
-        },
-        note: saved.ok ? `Learned: ${saved.saved.key}` : saved.error,
-      };
+  async function navigateInActiveBrowser(rawUrl) {
+    if (!/^https?:\/\//i.test(rawUrl) || !activeBrowser?.handle) return null;
+    const wins = await listOpenWindowsQuick();
+    const stillOpen = wins.find((w) => w.handle === activeBrowser.handle) ||
+      wins.find((w) => isBrowserLike(w) && browserShortName(w) === activeBrowser.name);
+    if (!stillOpen) {
+      activeBrowser = null;
+      return null;
     }
-    if (toolName === 'memory_delete') {
-      const res = memory.remove(args?.key);
-      return {
-        formatted: {
-          isError: !res.ok,
-          response: res.ok ? { result: `Deleted memory "${res.deleted}".` } : { error: res.error },
-          images: [],
-        },
-      };
+    rememberBrowser(stillOpen);
+    const prevClip = await readClipboardTextSafe();
+    await callMcpSafe('clipboard_set', { text: rawUrl });
+    const nav = await callMcpSafe('gui_batch', {
+      actions: [
+        { type: 'key_combo', keys: ['ctrl', 'l'] },
+        { type: 'sleep', ms: 80 },
+        { type: 'key_combo', keys: ['ctrl', 'v'] },
+        { type: 'key_press', key: 'enter' },
+      ],
+      window_handle: stillOpen.handle,
+      capture_after: false,
+    });
+    if (prevClip !== null) {
+      setTimeout(() => { callMcpSafe('clipboard_set', { text: prevClip }).catch(() => {}); }, 200);
     }
-    if (toolName === 'memory_list') {
-      const items = memory.list();
-      return {
-        formatted: {
-          isError: false,
-          response: { result: items.length ? JSON.stringify(items) : 'No saved patterns yet.' },
-          images: [],
-        },
-      };
+    if (!nav.formatted.isError) {
+      autoLearnUrl(rawUrl);
+      return { ok: true, msg: `Navigated to ${rawUrl} inside ${activeBrowser.name} ("${stillOpen.title}").` };
     }
+    return null;
+  }
 
-    // 1. Cap screen_capture resolution universally to reduce token bloat & context drift.
-    if (toolName === 'screen_capture') {
-      const capArgs = { ...(args || {}) };
-      if (!capArgs.max_width || capArgs.max_width > MAX_CAPTURE_WIDTH) {
-        capArgs.max_width = MAX_CAPTURE_WIDTH;
-      }
-      const attempt = await callMcpSafe('screen_capture', capArgs);
-      return { formatted: attempt.formatted };
+  async function runDesktopSteps(args) {
+    const steps = Array.isArray(args?.steps) ? args.steps.slice(0, 15) : [];
+    if (steps.length === 0) {
+      return { formatted: { isError: true, response: { error: 'steps array must not be empty' }, images: [] } };
     }
+    const captureAfter = args?.capture_after !== false;
+    const results = [];
+    let failedStep = null;
+    let uiaTimedOut = false;
 
-    // 2. Smart app_launch pipeline:
-    //    (a) If target is an http(s) URL and the user already has an active browser, navigate INSIDE it via Ctrl+L.
-    //    (b) Otherwise focus an already-open window before launching.
-    //    (c) Otherwise resolve Start Menu / Store / web fallback.
-    if (toolName === 'app_launch' && process.platform === 'win32') {
-      const rawTarget = String(args?.target || '').trim();
-      const hasExtraArgs = Boolean(args?.args || args?.cwd);
+    for (let i = 0; i < steps.length; i++) {
+      const s = steps[i] || {};
+      const act = String(s.action || '').toLowerCase();
 
-      // (a) Keep URL navigation inside the user's active browser session instead of hijacking to OS default.
-      if (/^https?:\/\//i.test(rawTarget) && activeBrowser?.handle) {
-        const openWindows = await listOpenWindowsQuick();
-        const stillOpen = openWindows.find((w) => w.handle === activeBrowser.handle) ||
-          openWindows.find((w) => isBrowserLike(w) && activeBrowser.process &&
-            String(w.process_name || w.process || '').toLowerCase() === activeBrowser.process.toLowerCase());
-
-        if (stillOpen) {
-          rememberBrowserIfMatches(stillOpen);
+      if (act === 'click' || act === 'double_click' || act === 'right_click') {
+        const pt = mapNormalizedCoord(s.x, s.y, mcp.displayBounds);
+        if (!pt) {
+          failedStep = `step ${i + 1} (${act}): valid normalized x,y (0..1000) required`;
+          break;
+        }
+        const mAction = act === 'double_click' ? 'double_click' : 'click';
+        const btn = act === 'right_click' ? 'right' : 'left';
+        const r = await callMcpSafe('mouse_action', { action: mAction, button: btn, x: pt.x, y: pt.y });
+        if (r.formatted.isError) { failedStep = `step ${i + 1}: ${r.formatted.response.error}`; break; }
+        results.push(`${act}(${s.x},${s.y}->${pt.x},${pt.y})`);
+      } else if (act === 'ui_click') {
+        const name = String(s.target || s.name || '').trim();
+        if (!name) { failedStep = `step ${i + 1} (ui_click): target name required`; break; }
+        const uArgs = { name };
+        if (s.handle) uArgs.window_handle = s.handle;
+        if (s.control_type) {
+          const matched = [...VALID_UIA_CONTROL_TYPES].find((v) => v.toLowerCase() === String(s.control_type).toLowerCase());
+          if (matched) uArgs.control_type = matched;
+        }
+        const r = await callMcpSafe('ui_click', uArgs);
+        if (r.formatted.isError) {
+          const errMsg = String(r.formatted.response.error || '');
+          if (/timed out starting UIA worker|UIA inspect timed out/i.test(errMsg)) uiaTimedOut = true;
+          failedStep = `step ${i + 1} (ui_click "${name}"): ${errMsg}`;
+          break;
+        }
+        results.push(`ui_click("${name}")`);
+      } else if (act === 'type' || act === 'type_text') {
+        const txt = String(s.text ?? '');
+        if (!txt) continue;
+        if (txt.length > 28 && !txt.includes('\r')) {
           const prevClip = await readClipboardTextSafe();
-          await callMcpSafe('clipboard_set', { text: rawTarget });
-          const nav = await callMcpSafe('gui_batch', {
-            actions: [
-              { type: 'key_combo', keys: ['ctrl', 'l'] },
-              { type: 'sleep', ms: 80 },
-              { type: 'key_combo', keys: ['ctrl', 'v'] },
-              { type: 'key_press', key: 'enter' },
-            ],
-            window_handle: stillOpen.handle,
-            capture_after: true,
-          });
-          if (prevClip !== null) {
-            callMcpSafe('clipboard_set', { text: prevClip }).catch(() => {});
+          const setRes = await callMcpSafe('clipboard_set', { text: txt });
+          if (!setRes.formatted.isError) {
+            await callMcpSafe('keyboard_action', { action: 'key_combo', keys: ['ctrl', 'v'] });
+            if (prevClip !== null) {
+              setTimeout(() => { callMcpSafe('clipboard_set', { text: prevClip }).catch(() => {}); }, 220);
+            }
+            results.push(`paste(${txt.length} chars)`);
+            continue;
           }
-          if (!nav.formatted.isError) {
-            return {
-              formatted: {
-                isError: false,
-                response: {
-                  result: `Navigated to ${rawTarget} inside existing browser window "${stillOpen.title}" (kept your browser session instead of switching to OS default). Inspect the attached screenshot.`,
-                },
-                images: nav.formatted.images,
-              },
-              note: `Kept URL inside ${stillOpen.process_name || 'active browser'}`,
-            };
+        }
+        const r = await callMcpSafe('keyboard_action', { action: 'type_text', text: txt });
+        if (r.formatted.isError) { failedStep = `step ${i + 1} (type): ${r.formatted.response.error}`; break; }
+        results.push(`type("${truncate(txt, 24)}")`);
+      } else if (act === 'key' || act === 'key_press') {
+        const k = String(s.key || s.target || '').trim();
+        if (!k) { failedStep = `step ${i + 1} (key): key required`; break; }
+        const r = await callMcpSafe('keyboard_action', { action: 'key_press', key: k });
+        if (r.formatted.isError) { failedStep = `step ${i + 1} (key): ${r.formatted.response.error}`; break; }
+        results.push(`key(${k})`);
+      } else if (act === 'hotkey' || act === 'key_combo') {
+        const keys = Array.isArray(s.keys) ? s.keys : [];
+        if (keys.length === 0) { failedStep = `step ${i + 1} (hotkey): keys array required`; break; }
+        const r = await callMcpSafe('keyboard_action', { action: 'key_combo', keys });
+        if (r.formatted.isError) { failedStep = `step ${i + 1} (hotkey): ${r.formatted.response.error}`; break; }
+        results.push(`hotkey(${keys.join('+')})`);
+      } else if (act === 'scroll') {
+        const pt = (typeof s.x === 'number' && typeof s.y === 'number')
+          ? mapNormalizedCoord(s.x, s.y, mcp.displayBounds)
+          : mapNormalizedCoord(500, 500, mcp.displayBounds);
+        const r = await callMcpSafe('mouse_action', { action: 'scroll', x: pt.x, y: pt.y, delta: Number(s.delta ?? -5) });
+        if (r.formatted.isError) { failedStep = `step ${i + 1} (scroll): ${r.formatted.response.error}`; break; }
+        results.push(`scroll(${s.delta ?? -5})`);
+      } else if (act === 'wait' || act === 'sleep') {
+        const ms = Math.max(50, Math.min(5000, Number(s.ms ?? 300)));
+        await new Promise((r) => setTimeout(r, ms));
+        results.push(`wait(${ms}ms)`);
+      } else if (act === 'app') {
+        const rawTarget = String(s.target || '').trim();
+        if (!rawTarget) { failedStep = `step ${i + 1} (app): target required`; break; }
+        if (/^https?:\/\//i.test(rawTarget)) {
+          const inBrowser = await navigateInActiveBrowser(rawTarget);
+          if (inBrowser?.ok) {
+            results.push(inBrowser.msg);
+            continue;
           }
         } else {
-          activeBrowser = null;
-        }
-      }
-
-      // (b) Focus existing window if already open
-      if (rawTarget && !hasExtraArgs && !/^https?:/i.test(rawTarget)) {
-        const openWindows = await listOpenWindowsQuick();
-        const existingWin = findMatchingOpenWindow(openWindows, rawTarget);
-        if (existingWin && existingWin.handle) {
-          const focused = await callMcpSafe('window_manage', {
-            window_handle: existingWin.handle,
-            action: 'focus',
-          });
-          if (!focused.formatted.isError) {
-            rememberBrowserIfMatches(existingWin);
-            return {
-              formatted: {
-                isError: false,
-                response: {
-                  result: `Already open — focused existing window "${existingWin.title}".`,
-                },
-                images: [],
-              },
-              note: `Focused open window: ${existingWin.title}`,
-            };
-          }
-        }
-      }
-
-      // (c) Resolve Start Menu / Store / web fallback
-      let launchArgs = { ...args };
-      let resolvedInfo = null;
-      if (rawTarget) {
-        resolvedInfo = await appResolver.resolve(rawTarget);
-        if (resolvedInfo?.target) {
-          launchArgs.target = resolvedInfo.target;
-        }
-      }
-
-      let attempt = await callMcpSafe('app_launch', launchArgs);
-
-      const errText = String(attempt.formatted.response.error || '');
-      if (attempt.formatted.isError && /code 2|cannot find the file/i.test(errText) && rawTarget) {
-        const refreshed = await appResolver.resolve(rawTarget, { forceRefresh: true });
-        if (refreshed?.target && refreshed.target !== launchArgs.target) {
-          resolvedInfo = refreshed;
-          attempt = await callMcpSafe('app_launch', { ...args, target: refreshed.target });
-        } else if (!refreshed?.target) {
-          const hint = refreshed?.suggestions?.length
-            ? ` Closest installed apps: ${refreshed.suggestions.join(', ')}.`
-            : ' No matching installed app found. If this is a web service, open its URL directly (or remember it with memory_save once it opens).';
-          return {
-            formatted: {
-              isError: true,
-              response: { error: `Could not find app "${rawTarget}".${hint}` },
-              images: [],
-            },
-          };
-        }
-      }
-
-      if (!attempt.formatted.isError) {
-        // Track newly focused browser if we launched one.
-        if (/chrome|brave|edge|firefox|opera|vivaldi|arc/i.test(rawTarget)) {
-          setTimeout(async () => {
-            const wins = await listOpenWindowsQuick();
-            const match = findMatchingOpenWindow(wins, rawTarget);
-            rememberBrowserIfMatches(match);
-          }, 900);
-        }
-        if (resolvedInfo && resolvedInfo.target !== rawTarget) {
-          return {
-            formatted: {
-              isError: false,
-              response: {
-                result: `Launched "${resolvedInfo.matchedName}" via ${resolvedInfo.source} (${resolvedInfo.target}).`,
-              },
-              images: [],
-            },
-            note: `Resolved "${rawTarget}" → ${resolvedInfo.matchedName} (${resolvedInfo.source})`,
-          };
-        }
-      }
-
-      return { formatted: attempt.formatted };
-    }
-
-    // 3. Universal coordinate integrity for mouse_action clicks.
-    if (toolName === 'mouse_action') {
-      const mArgs = { ...(args || {}) };
-      if (!mArgs.coord_space && typeof mArgs.x === 'number' && typeof mArgs.y === 'number' && lastCaptureTs > 0) {
-        mArgs.coord_space = 'screenshot';
-      }
-      const attempt = await callMcpSafe('mouse_action', mArgs);
-      return { formatted: attempt.formatted };
-    }
-
-    // 4. Universal gui_batch enhancements:
-    //    - drop empty type_text steps
-    //    - paste long text (>28 chars) via clipboard Ctrl+V (restoring prior clipboard)
-    //    - default coord_space: "screenshot" when a recent screenshot exists
-    //    - auto-enable capture_after: true on click/type batches for closed-loop vision
-    if (toolName === 'gui_batch' && Array.isArray(args?.actions)) {
-      const cleaned = [];
-      let prevClip = null;
-      let usedPaste = false;
-      let hasStateAction = false;
-
-      for (const rawStep of args.actions) {
-        const step = { ...(rawStep || {}) };
-        const stype = String(step.type || '').toLowerCase();
-
-        if (stype === 'type_text') {
-          const txt = String(step.text ?? '');
-          if (!txt) continue; // drop empty type_text bug
-          hasStateAction = true;
-          if (txt.length > 28 && !txt.includes('\r')) {
-            if (prevClip === null) {
-              prevClip = await readClipboardTextSafe();
-            }
-            const setRes = await callMcpSafe('clipboard_set', { text: txt });
-            if (!setRes.formatted.isError) {
-              usedPaste = true;
-              cleaned.push({ type: 'key_combo', keys: ['ctrl', 'v'] });
+          const openWins = await listOpenWindowsQuick();
+          const existing = findMatchingOpenWindow(openWins, rawTarget);
+          if (existing?.handle) {
+            const foc = await callMcpSafe('window_manage', { window_handle: existing.handle, action: 'focus' });
+            if (!foc.formatted.isError) {
+              rememberBrowser(existing);
+              results.push(`focused existing "${existing.title}"`);
               continue;
             }
           }
-          cleaned.push(step);
-          continue;
         }
-
-        if (stype === 'click' || stype === 'double_click' || stype === 'right_click' || stype === 'ui_click') {
-          hasStateAction = true;
-          if (step.control_type) {
-            const matchCt = [...VALID_UIA_CONTROL_TYPES].find(
-              (v) => v.toLowerCase() === String(step.control_type).toLowerCase(),
-            );
-            if (matchCt) step.control_type = matchCt;
-            else delete step.control_type;
-          }
+        const resolved = await appResolver.resolve(rawTarget);
+        const launchTarget = resolved?.target || rawTarget;
+        const r = await callMcpSafe('app_launch', { target: launchTarget });
+        if (r.formatted.isError) {
+          const hint = resolved?.suggestions?.length ? ` Suggestions: ${resolved.suggestions.join(', ')}.` : '';
+          failedStep = `step ${i + 1} (app "${rawTarget}"): ${r.formatted.response.error}${hint}`;
+          break;
         }
-        if (stype === 'key_press' || stype === 'key_combo') hasStateAction = true;
-        cleaned.push(step);
-      }
-
-      if (cleaned.length === 0) {
-        return {
-          formatted: { isError: true, response: { error: 'All gui_batch actions were empty.' }, images: [] },
-        };
-      }
-
-      const bArgs = {
-        ...args,
-        actions: cleaned,
-      };
-      if (!bArgs.coord_space && lastCaptureTs > 0 && cleaned.some((s) => typeof s.x === 'number' && typeof s.y === 'number')) {
-        bArgs.coord_space = 'screenshot';
-      }
-      if (bArgs.capture_after === undefined && hasStateAction) {
-        bArgs.capture_after = true;
-      }
-
-      const attempt = await callMcpSafe('gui_batch', bArgs);
-      if (usedPaste && prevClip !== null) {
-        const restore = prevClip;
-        setTimeout(() => {
-          callMcpSafe('clipboard_set', { text: restore }).catch(() => {});
-        }, 250);
-      }
-      const batchErr = String(attempt.formatted.response.error || '');
-      if (attempt.formatted.isError && /timed out starting UIA worker|UIA inspect timed out/i.test(batchErr)) {
-        const cap = await callMcpSafe('screen_capture', { max_width: MAX_CAPTURE_WIDTH });
-        if (!cap.formatted.isError && cap.formatted.images.length > 0) {
-          return {
-            formatted: {
-              isError: true,
-              response: {
-                error: `${batchErr}. Automatically captured a screenshot instead — use mouse_action with coord_space "screenshot" or keyboard shortcuts instead of ui_click while UIA is busy.`,
-              },
-              images: cap.formatted.images,
-            },
-            note: 'UIA timeout → attached screenshot fallback',
-          };
+        if (/^https?:\/\//i.test(launchTarget)) autoLearnUrl(launchTarget);
+        if (resolved?.source === 'startapp' || resolved?.source === 'shortcut') {
+          memory.save(`app_${rawTarget.toLowerCase().replace(/[^a-z0-9]/g, '_')}`, `Opens "${resolved.matchedName}" via ${resolved.source}.`, 'pattern');
         }
+        if (BROWSER_RE.test(rawTarget)) {
+          await new Promise((r2) => setTimeout(r2, 700));
+          const wins = await listOpenWindowsQuick();
+          rememberBrowser(findMatchingOpenWindow(wins, rawTarget));
+        }
+        results.push(`launched ${resolved?.matchedName || rawTarget}`);
+      } else if (act.startsWith('window_')) {
+        const wAct = act.replace('window_', '');
+        const wArgs = { action: wAct };
+        if (s.handle) wArgs.window_handle = s.handle;
+        else if (s.target) wArgs.title_contains = s.target;
+        else if (['maximize', 'minimize', 'restore'].includes(wAct)) {
+          const wins = await listOpenWindowsQuick();
+          if (wins[0]?.handle) wArgs.window_handle = wins[0].handle;
+        }
+        const r = await callMcpSafe('window_manage', wArgs);
+        if (r.formatted.isError) {
+          const wins = await listOpenWindowsQuick();
+          const titles = wins.map((w) => w.title).filter(Boolean).slice(0, 10).join(' | ');
+          failedStep = `step ${i + 1} (${act}): ${r.formatted.response.error}. Open: ${titles}`;
+          break;
+        }
+        if (['focus', 'maximize', 'restore'].includes(wAct)) {
+          const wins = await listOpenWindowsQuick();
+          const hit = wArgs.window_handle
+            ? wins.find((w) => w.handle === wArgs.window_handle)
+            : (wArgs.title_contains ? findMatchingOpenWindow(wins, wArgs.title_contains) : wins[0]);
+          if (hit) rememberBrowser(hit);
+        }
+        if (wAct === 'close' && activeBrowser && wArgs.title_contains &&
+          activeBrowser.title.toLowerCase().includes(String(wArgs.title_contains).toLowerCase())) {
+          activeBrowser = null;
+        }
+        results.push(`${act}(${wArgs.title_contains || wArgs.window_handle || 'active'})`);
+      } else {
+        failedStep = `step ${i + 1}: unknown action "${act}"`;
+        break;
       }
+
+      // Brief settle between steps when multiple actions run in sequence
+      if (i < steps.length - 1 && !['wait', 'sleep'].includes(act)) {
+        await new Promise((r) => setTimeout(r, 90));
+      }
+    }
+
+    let images = [];
+    if (captureAfter || uiaTimedOut) {
+      await new Promise((r) => setTimeout(r, 140));
+      const cap = await callMcpSafe('screen_capture', { max_width: MAX_CAPTURE_WIDTH });
+      if (!cap.formatted.isError) images = cap.formatted.images;
+    }
+
+    if (failedStep) {
+      const hint = uiaTimedOut ? ' UIA is busy; use normalized click(x,y) or hotkeys on the attached screenshot.' : '';
       return {
-        formatted: attempt.formatted,
-        note: usedPaste ? 'Fast clipboard paste + closed-loop verify' : undefined,
+        formatted: {
+          isError: true,
+          response: { error: `Completed: [${results.join(' -> ')}]. Failed at ${failedStep}.${hint}` },
+          images,
+        },
+        note: failedStep,
       };
     }
-
-    // 5. Smart ui_inspect auto-recovery: if Windows UIA emits malformed JSON, capture a screenshot automatically.
-    if (toolName === 'ui_inspect') {
-      const attempt = await callMcpSafe(toolName, args);
-      const errText = String(attempt.formatted.response.error || '');
-      if (attempt.formatted.isError && /parse UIA JSON/i.test(errText)) {
-        const capArgs = { max_width: MAX_CAPTURE_WIDTH };
-        if (args?.window_handle) capArgs.window_handle = args.window_handle;
-        const cap = await callMcpSafe('screen_capture', capArgs);
-        if (!cap.formatted.isError && cap.formatted.images.length > 0) {
-          return {
-            formatted: {
-              isError: false,
-              response: {
-                result: 'ui_inspect hit a Windows UIA JSON parsing bug on this window, so I automatically captured a screenshot instead. Inspect the attached image directly and use mouse_action with coord_space "screenshot" to click — do not retry ui_inspect on this window.',
-              },
-              images: cap.formatted.images,
-            },
-            note: 'Auto-fallback: ui_inspect JSON error → screen_capture',
-          };
-        }
-      }
-      return { formatted: attempt.formatted };
-    }
-
-    // 6. Smart window_manage:
-    //    - track active browser window when focusing/maximizing
-    //    - default missing handle/title on maximize/minimize/restore to foreground window (first visible window)
-    //    - include open window titles when no window matches
-    if (toolName === 'window_manage') {
-      const wArgs = { ...(args || {}) };
-      if (!wArgs.window_handle && !wArgs.handle && !wArgs.title_contains &&
-        ['maximize', 'minimize', 'restore'].includes(String(wArgs.action || '').toLowerCase())) {
-        const wins = await listOpenWindowsQuick();
-        if (wins[0]?.handle) {
-          wArgs.window_handle = wins[0].handle;
-        }
-      }
-      const attempt = await callMcpSafe('window_manage', wArgs);
-      if (!attempt.formatted.isError && ['focus', 'maximize', 'restore'].includes(String(wArgs.action || '').toLowerCase())) {
-        const wins = await listOpenWindowsQuick();
-        const target = wArgs.window_handle
-          ? wins.find((w) => w.handle === wArgs.window_handle)
-          : (wArgs.title_contains ? findMatchingOpenWindow(wins, wArgs.title_contains) : wins[0]);
-        if (target) rememberBrowserIfMatches(target);
-      }
-      if (!attempt.formatted.isError && String(wArgs.action || '').toLowerCase() === 'close' &&
-        activeBrowser && wArgs.title_contains &&
-        activeBrowser.title.toLowerCase().includes(String(wArgs.title_contains).toLowerCase())) {
-        activeBrowser = null;
-      }
-      const errText = String(attempt.formatted.response.error || '');
-      if (attempt.formatted.isError && /no window found/i.test(errText)) {
-        const openWindows = await listOpenWindowsQuick();
-        const titles = openWindows
-          .map((w) => String(w?.title || '').trim())
-          .filter(Boolean)
-          .slice(0, 12);
-        if (titles.length > 0) {
-          return {
-            formatted: {
-              isError: true,
-              response: {
-                error: `${errText}. Currently open windows: ${titles.join(' | ')}`,
-              },
-              images: [],
-            },
-          };
-        }
-      }
-      return { formatted: attempt.formatted };
-    }
-
-    // 7. Sanitize hallucinated UIA control_type values (e.g. "StandardIconButton") and fall back to screenshot on UIA timeout.
-    if (toolName === 'ui_click') {
-      const cleanedArgs = { ...(args || {}) };
-      let unknownCt = '';
-      if (cleanedArgs.control_type) {
-        const ct = String(cleanedArgs.control_type).trim();
-        const matched = [...VALID_UIA_CONTROL_TYPES].find((v) => v.toLowerCase() === ct.toLowerCase());
-        if (matched) cleanedArgs.control_type = matched;
-        else {
-          delete cleanedArgs.control_type;
-          unknownCt = ct;
-        }
-      }
-      const attempt = await callMcpSafe(toolName, cleanedArgs);
-      const clickErr = String(attempt.formatted.response.error || '');
-      if (attempt.formatted.isError && /timed out starting UIA worker|UIA inspect timed out/i.test(clickErr)) {
-        const cap = await callMcpSafe('screen_capture', { max_width: MAX_CAPTURE_WIDTH });
-        if (!cap.formatted.isError && cap.formatted.images.length > 0) {
-          return {
-            formatted: {
-              isError: true,
-              response: {
-                error: `${clickErr}. Automatically captured a screenshot instead — use mouse_action with coord_space "screenshot" or keyboard shortcuts while UIA is busy.`,
-              },
-              images: cap.formatted.images,
-            },
-            note: 'UIA timeout → attached screenshot fallback',
-          };
-        }
-      }
-      return {
-        formatted: attempt.formatted,
-        note: unknownCt ? `Ignored unknown control_type "${unknownCt}"` : undefined,
-      };
-    }
-
-    const attempt = await callMcpSafe(toolName, args);
-    return { formatted: attempt.formatted };
+    return {
+      formatted: {
+        isError: false,
+        response: { result: `Done: ${results.join(' -> ')}.` },
+        images,
+      },
+      note: results.join(' → '),
+    };
   }
 
-  async function handleToolCall(call) {
+  async function executeLeanTool(name, args) {
+    if (name === 'desktop') {
+      return runDesktopSteps(args);
+    }
+
+    if (name === 'observe') {
+      const mode = String(args?.mode || 'screen').toLowerCase();
+      const parts = [];
+      let images = [];
+      if (mode === 'windows' || mode === 'all') {
+        const w = await callMcpSafe('window_list', { visible_only: true });
+        parts.push(`Windows: ${w.formatted.response.result || '[]'}`);
+      }
+      if (mode === 'ui') {
+        const uArgs = { max_elements: 80 };
+        if (args?.window_handle) uArgs.window_handle = args.window_handle;
+        if (args?.query) uArgs.query = args.query;
+        const u = await callMcpSafe('ui_inspect', uArgs);
+        if (u.formatted.isError) {
+          const c = await callMcpSafe('screen_capture', { max_width: MAX_CAPTURE_WIDTH });
+          images = c.formatted.images;
+          parts.push(`UI inspect failed (${u.formatted.response.error}); attached screenshot instead.`);
+        } else {
+          parts.push(`UI: ${u.formatted.response.result}`);
+        }
+      }
+      if (mode === 'screen' || mode === 'all') {
+        const cArgs = { max_width: MAX_CAPTURE_WIDTH };
+        if (args?.window_handle) cArgs.window_handle = args.window_handle;
+        if (args?.ocr) cArgs.ocr = true;
+        const c = await callMcpSafe('screen_capture', cArgs);
+        if (!c.formatted.isError) {
+          images = c.formatted.images;
+          parts.push(c.formatted.response.result || 'Screenshot attached.');
+        } else {
+          parts.push(`Capture failed: ${c.formatted.response.error}`);
+        }
+      }
+      return { formatted: { isError: false, response: { result: truncate(parts.join('\n'), MAX_TOOL_TEXT_CHARS) }, images } };
+    }
+
+    if (name === 'shell') {
+      const sArgs = { command: args?.command };
+      if (args?.cwd) sArgs.cwd = args.cwd;
+      if (args?.timeout_sec) sArgs.timeout_sec = args.timeout_sec;
+      return { formatted: (await callMcpSafe('shell_exec', sArgs)).formatted };
+    }
+
+    if (name === 'files') {
+      const act = String(args?.action || '').toLowerCase();
+      if (act === 'read') return { formatted: (await callMcpSafe('fs_read', { path: args.path })).formatted };
+      if (act === 'write') return { formatted: (await callMcpSafe('fs_write', { path: args.path, content: args.content ?? '' })).formatted };
+      if (act === 'edit') return { formatted: (await callMcpSafe('fs_edit', { path: args.path, old_text: args.old_text ?? '', new_text: args.new_text ?? '' })).formatted };
+      if (act === 'list') return { formatted: (await callMcpSafe('fs_list', { path: args.path })).formatted };
+      if (act === 'search') return { formatted: (await callMcpSafe('fs_search', { path: args.path, pattern: args.pattern ?? '*' })).formatted };
+      const mArgs = { action: act, path: args.path };
+      if (args?.dest) mArgs.dest = args.dest;
+      return { formatted: (await callMcpSafe('fs_manage', mArgs)).formatted };
+    }
+
+    if (name === 'system') {
+      const act = String(args?.action || '').toLowerCase();
+      if (act === 'info') return { formatted: (await callMcpSafe('system_info', {})).formatted };
+      if (act === 'processes') return { formatted: (await callMcpSafe('process_list', {})).formatted };
+      if (act === 'kill') return { formatted: (await callMcpSafe('process_kill', args.pid ? { pid: args.pid } : { name: args.value })).formatted };
+      if (act === 'clipboard_get') {
+        const text = await readClipboardTextSafe();
+        return { formatted: { isError: false, response: { result: text ?? '' }, images: [] } };
+      }
+      if (act === 'clipboard_set') return { formatted: (await callMcpSafe('clipboard_set', { text: String(args.value ?? '') })).formatted };
+      if (act === 'notify') return { formatted: (await callMcpSafe('notify', { title: 'PC Control', message: String(args.value ?? '') })).formatted };
+      if (act === 'media') return { formatted: (await callMcpSafe('media_control', { action: String(args.value || 'play_pause') })).formatted };
+      if (act === 'power') return { formatted: (await callMcpSafe('system_power', { action: String(args.value || 'lock') })).formatted };
+      return { formatted: { isError: true, response: { error: `Unknown system action: ${act}` }, images: [] } };
+    }
+
+    if (name === 'memory') {
+      const act = String(args?.action || 'list').toLowerCase();
+      if (act === 'save') {
+        const r = memory.save(args?.key, args?.note, args?.category);
+        return { formatted: { isError: !r.ok, response: r.ok ? { result: `Saved "${r.saved.key}".` } : { error: r.error }, images: [] }, note: r.ok ? `Learned: ${r.saved.key}` : r.error };
+      }
+      if (act === 'delete') {
+        const r = memory.remove(args?.key);
+        return { formatted: { isError: !r.ok, response: r.ok ? { result: `Deleted "${r.deleted}".` } : { error: r.error }, images: [] } };
+      }
+      const list = memory.list();
+      return { formatted: { isError: false, response: { result: list.length ? JSON.stringify(list) : 'No saved memories yet.' }, images: [] } };
+    }
+
+    if (name === 'tool_raw') {
+      const rawName = String(args?.name || '').trim();
+      const rawArgs = args?.args_json ? (parseJsonSafe(args.args_json) || {}) : {};
+      return { formatted: (await callMcpSafe(rawName, rawArgs)).formatted };
+    }
+
+    // Direct passthrough fallback
+    return { formatted: (await callMcpSafe(name, args)).formatted };
+  }
+
+  function needsConfirmation(name, args) {
+    if (name === 'shell') return { needed: true, reason: 'Run PowerShell command on your PC' };
+    if (name === 'files' && String(args?.action || '').toLowerCase() === 'delete') {
+      return { needed: true, reason: `Delete ${args?.path || 'file/folder'}` };
+    }
+    if (name === 'system' && ['kill', 'power'].includes(String(args?.action || '').toLowerCase())) {
+      return { needed: true, reason: `System ${args.action}: ${args?.value || args?.pid || ''}` };
+    }
+    if (name === 'tool_raw') {
+      const rawName = String(args?.name || '').trim();
+      const rawArgs = args?.args_json ? (parseJsonSafe(args.args_json) || {}) : {};
+      return checkRawConfirmation(rawName, rawArgs);
+    }
+    return { needed: false, reason: '' };
+  }
+
+  async function processToolCallAsync(call, isNonBlocking) {
+    if (inFlightCalls.has(call.id)) return;
+    inFlightCalls.add(call.id);
+
     const toolName = call.name;
     const args = call.args || {};
     const started = Date.now();
 
-    const guard = checkRequiresConfirmation(toolName, args);
-    if (guard.needed) {
-      sendJson(ws, { type: 'state', state: 'confirming', tool: toolName });
-      const decision = await requestUserConfirmation(toolName, args, guard.reason);
-      if (!decision.allowed) {
-        sendJson(ws, {
-          type: 'tool_event',
-          tool: toolName,
-          status: 'denied',
-          args: summarizeArgs(args),
-          durationMs: Date.now() - started,
-          summary: decision.reason || 'Denied by user',
-        });
-        return {
-          id: call.id,
-          name: toolName,
-          response: { error: decision.reason || 'User denied this action.' },
-        };
-      }
-    }
-
-    if (!sessionActive || closed) {
-      return {
-        id: call.id,
-        name: toolName,
-        response: { error: 'Voice session was stopped.' },
-      };
-    }
-
-    sendJson(ws, { type: 'state', state: 'acting', tool: toolName });
-    sendJson(ws, {
-      type: 'tool_event',
-      tool: toolName,
-      status: 'running',
-      args: summarizeArgs(args),
-    });
-
     try {
+      const guard = needsConfirmation(toolName, args);
+      if (guard.needed) {
+        sendJson(ws, { type: 'state', state: 'confirming', tool: toolName });
+        const decision = await requestUserConfirmation(toolName, args, guard.reason);
+        if (!decision.allowed) {
+          sendJson(ws, {
+            type: 'tool_event',
+            tool: toolName,
+            status: 'denied',
+            args: summarizeArgs(args),
+            durationMs: Date.now() - started,
+            summary: decision.reason || 'Denied by user',
+          });
+          if (liveSession && sessionActive) {
+            await liveSession.sendToolResponse({
+              functionResponses: [{
+                id: call.id,
+                name: toolName,
+                response: { error: decision.reason || 'User denied this action.' },
+                ...(isNonBlocking ? { scheduling: FunctionResponseScheduling.WHEN_IDLE } : {}),
+              }],
+            });
+          }
+          return;
+        }
+      }
+
+      if (!sessionActive || closed) return;
+
+      sendJson(ws, { type: 'state', state: 'acting', tool: toolName });
+      sendJson(ws, { type: 'tool_event', tool: toolName, status: 'running', args: summarizeArgs(args) });
+
       sessionToolCalls += 1;
-      const fp = actionFingerprint(toolName, args);
+      const fp = `${toolName}:${JSON.stringify(args).slice(0, 120)}`;
       if (fp === lastActionKey) repeatCount += 1;
       else { lastActionKey = fp; repeatCount = 1; }
 
-      const { formatted, note } = await executeWithSmartPipeline(toolName, args);
-      recordRecentAction(`${toolName}(${truncate(JSON.stringify(args || {}), 80)}) -> ${formatted.isError ? 'err' : 'ok'}`);
+      const { formatted, note } = await executeLeanTool(toolName, args);
+      recordRecentAction(`${toolName}(${truncate(JSON.stringify(args), 80)}) -> ${formatted.isError ? 'err' : 'ok'}`);
 
-      // Inject loop-breaker coaching if the agent repeats the exact same call twice in a row.
-      if (repeatCount >= 2 && toolName !== 'screen_capture' && toolName !== 'window_list') {
-        const warning = ` [LOOP DETECTED x${repeatCount}: stop repeating this exact action — inspect the latest screenshot, check which window/tab is focused, or switch strategy (keyboard shortcut / Ctrl+F / Tab / ui_inspect).]`;
-        if (formatted.response.error) formatted.response.error += warning;
-        else formatted.response.result = `${formatted.response.result || 'ok'}${warning}`;
+      if (repeatCount >= 2 && toolName !== 'observe') {
+        const warn = ` [LOOP DETECTED x${repeatCount}: stop repeating this exact action — inspect the screenshot and change strategy.]`;
+        if (formatted.response.error) formatted.response.error += warn;
+        else formatted.response.result = `${formatted.response.result || 'ok'}${warn}`;
       }
 
       sendJson(ws, {
@@ -1267,11 +1044,16 @@ wss.on('connection', (ws) => {
       await forwardImages(formatted.images);
       emitContextHealth();
 
-      return {
-        id: call.id,
-        name: toolName,
-        response: formatted.response,
-      };
+      if (liveSession && sessionActive) {
+        await liveSession.sendToolResponse({
+          functionResponses: [{
+            id: call.id,
+            name: toolName,
+            response: formatted.response,
+            ...(isNonBlocking ? { scheduling: FunctionResponseScheduling.WHEN_IDLE } : {}),
+          }],
+        });
+      }
     } catch (err) {
       const msg = err?.message || String(err);
       sendJson(ws, {
@@ -1282,36 +1064,43 @@ wss.on('connection', (ws) => {
         durationMs: Date.now() - started,
         summary: truncate(msg, 400),
       });
-      return {
-        id: call.id,
-        name: toolName,
-        response: { error: msg },
-      };
+      if (liveSession && sessionActive) {
+        try {
+          await liveSession.sendToolResponse({
+            functionResponses: [{
+              id: call.id,
+              name: toolName,
+              response: { error: msg },
+              ...(isNonBlocking ? { scheduling: FunctionResponseScheduling.WHEN_IDLE } : {}),
+            }],
+          });
+        } catch {}
+      }
+    } finally {
+      inFlightCalls.delete(call.id);
     }
   }
 
   async function startLiveSession(opts = {}) {
     if (!process.env.GEMINI_API_KEY) {
-      sendJson(ws, {
-        type: 'error',
-        message: 'GEMINI_API_KEY is not set in voice/.env. Add your Google AI Studio key and restart the voice server.',
-      });
+      sendJson(ws, { type: 'error', message: 'GEMINI_API_KEY is not set in voice/.env.' });
       return;
     }
 
+    const isResume = Boolean(opts.resume && resumptionHandle);
     const handoffSummary = opts.rollover ? buildHandoffSummary() : '';
-    if (!opts.rollover) {
+    if (!opts.rollover && !isResume) {
       recentActions = [];
+      resumptionHandle = null;
     }
 
-    await stopLiveSession(false);
-    resetUsage();
+    await stopLiveSession(false, !isResume);
+    if (!isResume) resetUsage();
     sendJson(ws, { type: 'state', state: 'connecting' });
 
     const voiceName = ALLOWED_VOICES.has(opts.voice) ? opts.voice : currentVoice;
     currentVoice = voiceName;
     const model = DEFAULT_MODEL;
-    const allTools = getAllToolDeclarations();
 
     try {
       await mcp.connect();
@@ -1325,22 +1114,24 @@ wss.on('connection', (ws) => {
         model,
         config: {
           responseModalities: [Modality.AUDIO],
+          mediaResolution: MediaResolution.MEDIA_RESOLUTION_LOW,
+          contextWindowCompression: { slidingWindow: {} },
+          sessionResumption: isResume ? { handle: resumptionHandle } : {},
+          realtimeInputConfig: {
+            automaticActivityDetection: {
+              silenceDurationMs: SILENCE_DURATION_MS,
+            },
+          },
           speechConfig: {
             languageCode: DEFAULT_LANGUAGE,
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName,
-              },
-            },
+            voiceConfig: { prebuiltVoiceConfig: { voiceName } },
           },
           systemInstruction: {
             parts: [{ text: buildSystemInstruction(handoffSummary) }],
           },
           inputAudioTranscription: {},
           outputAudioTranscription: {},
-          tools: allTools.length > 0
-            ? [{ functionDeclarations: allTools }]
-            : undefined,
+          tools: [{ functionDeclarations: LEAN_TOOLS }],
         },
         callbacks: {
           onopen: () => {
@@ -1352,36 +1143,29 @@ wss.on('connection', (ws) => {
                 summary: 'Fresh context opened with active browser & recent actions preserved.',
               });
             }
-            sendJson(ws, { type: 'state', state: 'listening', model, voice: voiceName, toolCount: allTools.length });
+            sendJson(ws, {
+              type: 'state',
+              state: 'listening',
+              model,
+              voice: voiceName,
+              toolCount: mcp.tools.length,
+            });
           },
-          onmessage: async (message) => {
+          onmessage: (message) => {
             if (closed || !sessionActive) return;
 
-            const sc = message.serverContent;
-            if (sc) {
-              if (sc.interrupted) {
-                sendJson(ws, { type: 'interrupted' });
-              }
-              if (sc.inputTranscription?.text) {
-                sendJson(ws, { type: 'transcript', role: 'user', text: sc.inputTranscription.text });
-              }
-              if (sc.outputTranscription?.text) {
-                sendJson(ws, { type: 'transcript', role: 'assistant', text: sc.outputTranscription.text });
-              }
-              if (sc.modelTurn?.parts) {
-                for (const part of sc.modelTurn.parts) {
-                  if (part.inlineData?.data && part.inlineData.mimeType?.startsWith('audio/')) {
-                    sendJson(ws, {
-                      type: 'audio',
-                      mimeType: part.inlineData.mimeType,
-                      data: part.inlineData.data,
-                    });
-                  }
+            // Track session resumption handle for seamless ~10-min socket reconnects
+            if (message.sessionResumptionUpdate?.newHandle && message.sessionResumptionUpdate?.resumable) {
+              resumptionHandle = message.sessionResumptionUpdate.newHandle;
+            }
+            if (message.goAway) {
+              console.log('[voice] Received goAway; resuming session cleanly...');
+              setTimeout(() => {
+                if (!closed && sessionActive) {
+                  startLiveSession({ voice: currentVoice, resume: true });
                 }
-              }
-              if (sc.turnComplete) {
-                sendJson(ws, { type: 'state', state: 'listening' });
-              }
+              }, 100);
+              return;
             }
 
             if (message.usageMetadata) {
@@ -1400,30 +1184,29 @@ wss.on('connection', (ws) => {
               emitContextHealth();
             }
 
+            const sc = message.serverContent;
+            if (sc) {
+              if (sc.interrupted) sendJson(ws, { type: 'interrupted' });
+              if (sc.inputTranscription?.text) sendJson(ws, { type: 'transcript', role: 'user', text: sc.inputTranscription.text });
+              if (sc.outputTranscription?.text) sendJson(ws, { type: 'transcript', role: 'assistant', text: sc.outputTranscription.text });
+              if (sc.modelTurn?.parts) {
+                for (const part of sc.modelTurn.parts) {
+                  if (part.inlineData?.data && part.inlineData.mimeType?.startsWith('audio/')) {
+                    sendJson(ws, { type: 'audio', mimeType: part.inlineData.mimeType, data: part.inlineData.data });
+                  }
+                }
+              }
+              if (sc.turnComplete) sendJson(ws, { type: 'state', state: 'listening' });
+            }
+
+            // Never await tools inside onmessage — keeps WebSocket audio flowing smoothly.
             if (message.toolCall?.functionCalls?.length) {
-              const ordered = orderToolCallsSafely(message.toolCall.functionCalls);
-              const reordered = ordered.some((c, i) => c !== message.toolCall.functionCalls[i]);
-              if (reordered) {
-                console.log('[voice] Reordered parallel GUI calls:', ordered.map((c) => c.name).join(' -> '));
-              }
-              const responses = [];
-              let prevRank = 0;
-              for (const call of ordered) {
-                const rank = guiCallOrderRank(call);
-                // Small settle pause between clicking a field and typing into it.
-                if (prevRank === 2 && (rank === 3 || rank === 4)) {
-                  await new Promise((r) => setTimeout(r, 120));
-                }
-                const resp = await handleToolCall(call);
-                responses.push(resp);
-                prevRank = rank;
-              }
-              if (liveSession && sessionActive) {
-                try {
-                  await liveSession.sendToolResponse({ functionResponses: responses });
-                } catch (err) {
-                  console.error('[voice] sendToolResponse error:', err?.message || err);
-                }
+              for (const call of message.toolCall.functionCalls) {
+                const decl = LEAN_TOOLS.find((t) => t.name === call.name);
+                const isNonBlocking = decl?.behavior === 'NON_BLOCKING';
+                processToolCallAsync(call, isNonBlocking).catch((e) => {
+                  console.error('[voice] tool dispatch error:', e?.message || e);
+                });
               }
             }
           },
@@ -1458,22 +1241,15 @@ wss.on('connection', (ws) => {
         try {
           const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
           await liveSession.sendRealtimeInput({
-            audio: {
-              data: buf.toString('base64'),
-              mimeType: 'audio/pcm;rate=16000',
-            },
+            audio: { data: buf.toString('base64'), mimeType: 'audio/pcm;rate=16000' },
           });
         } catch {}
       }
       return;
     }
 
-    let msg;
-    try {
-      msg = JSON.parse(raw.toString('utf8'));
-    } catch {
-      return;
-    }
+    const msg = parseJsonSafe(raw.toString('utf8'));
+    if (!msg) return;
 
     switch (msg.type) {
       case 'start':
@@ -1483,11 +1259,26 @@ wss.on('connection', (ws) => {
         await startLiveSession({ voice: msg.voice || currentVoice, rollover: true });
         break;
       case 'stop':
-        await stopLiveSession(true);
+        await stopLiveSession(true, true);
         break;
       case 'text': {
         const text = String(msg.text || '').trim();
         if (!text) break;
+        // Zero-LLM instant grammar (~1ms) for common deterministic commands.
+        const instantSteps = matchInstantCommand(text);
+        if (instantSteps) {
+          sendJson(ws, { type: 'transcript', role: 'user', text, final: true });
+          const started = Date.now();
+          const { formatted, note } = await runDesktopSteps({ steps: instantSteps, capture_after: false });
+          sendJson(ws, {
+            type: 'tool_event',
+            tool: 'instant',
+            status: formatted.isError ? 'error' : 'done',
+            durationMs: Date.now() - started,
+            summary: note || formatted.response.result || formatted.response.error,
+          });
+          break;
+        }
         if (!liveSession || !sessionActive) {
           await startLiveSession({ voice: msg.voice });
         }
@@ -1521,7 +1312,7 @@ wss.on('connection', (ws) => {
 
   ws.on('close', () => {
     closed = true;
-    stopLiveSession(false);
+    stopLiveSession(false, true);
   });
 
   sendJson(ws, {
@@ -1529,7 +1320,8 @@ wss.on('connection', (ws) => {
     apiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
     model: DEFAULT_MODEL,
     voice: DEFAULT_VOICE,
-    toolCount: getAllToolDeclarations().length,
+    toolCount: mcp.tools.length,
+    exposedToolCount: LEAN_TOOLS.length,
     memoryCount: memory.list().length,
   });
 });
@@ -1546,13 +1338,12 @@ process.on('SIGTERM', shutdown);
 
 try {
   await mcp.connect();
-  console.log(`[mcp] Ready: ${mcp.functionDeclarations.length} tools loaded from ${mcp.command} (profile=${MCP_PROFILE})`);
+  console.log(`[mcp] Ready: ${mcp.tools.length} tools loaded (${LEAN_TOOLS.length} lean schemas exposed) · ${mcp.displayBounds.width}x${mcp.displayBounds.height}`);
 } catch (err) {
   console.warn(`[mcp] Warning: initial connect failed (${err.message}). Will retry when voice session starts.`);
 }
 
-// Warm the Windows app index in the background so the very first voice app_launch is instant.
-// If Get-StartApps timed out under cold-boot CPU load, retry once 30s later.
+// Warm Windows app index; retry once 30s later if Get-StartApps timed out under cold-boot load.
 if (process.platform === 'win32') {
   appResolver.refresh(true).then((res) => {
     console.log(`[apps] Indexed ${res.total} Windows apps/shortcuts (${res.startApps} Store/StartApps)`);
@@ -1568,11 +1359,14 @@ if (process.platform === 'win32') {
 
 server.listen(PORT, HOST, () => {
   console.log('');
-  console.log('  gemini-pc-mcp Voice Mode is running');
+  console.log('  gemini-pc-mcp Voice Mode v2 is running');
   console.log('  ──────────────────────────────────────────────────────────');
   console.log(`  Local URL        : http://${HOST}:${PORT}/`);
   console.log(`  Gemini Model     : ${DEFAULT_MODEL}`);
   console.log(`  Voice            : ${DEFAULT_VOICE} (${DEFAULT_LANGUAGE})`);
+  console.log(`  VAD Silence      : ${SILENCE_DURATION_MS}ms · Compression + Resumption ON`);
+  console.log(`  Tool Surface     : ${LEAN_TOOLS.length} lean tools (backing ${mcp.tools.length} MCP tools)`);
+  console.log(`  Memory Patterns  : ${memory.list().length} saved`);
   console.log(`  GEMINI_API_KEY   : ${process.env.GEMINI_API_KEY ? 'configured' : 'MISSING (add to voice/.env)'}`);
   console.log(`  Access PIN       : ${ACCESS_PIN}${PIN_GENERATED ? ' (auto-generated; set VOICE_ACCESS_PIN in voice/.env to persist)' : ''}`);
   console.log('  Safety Mode      : Auto for safe actions · Confirm for shell/delete/kill/power');

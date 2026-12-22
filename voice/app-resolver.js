@@ -103,7 +103,7 @@ async function loadStartApps() {
         '-Command',
         '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-StartApps | Select-Object Name, AppID | ConvertTo-Json -Compress',
       ],
-      { timeout: 25_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+      { timeout: 45_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
     );
     const trimmed = String(stdout || '').trim();
     if (!trimmed) return [];
@@ -125,7 +125,8 @@ async function loadStartApps() {
       });
     }
     return items;
-  } catch {
+  } catch (err) {
+    console.warn('[apps] Get-StartApps failed:', err?.message || err);
     return [];
   }
 }
