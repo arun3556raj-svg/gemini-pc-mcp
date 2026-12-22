@@ -11,6 +11,7 @@ import { GoogleGenAI, Modality } from '@google/genai';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { WindowsAppResolver, findMatchingOpenWindow } from './app-resolver.js';
+import { AgentMemory, MEMORY_TOOL_DECLARATIONS } from './memory.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -330,6 +331,32 @@ class McpBridge {
 
 const mcp = new McpBridge();
 const appResolver = new WindowsAppResolver();
+const memory = new AgentMemory();
+
+const MAX_CAPTURE_WIDTH = 1280;
+const ROLLOVER_SCREENSHOT_THRESHOLD = 10;
+const ROLLOVER_TOKEN_THRESHOLD = 35_000;
+const BROWSER_RE = /\b(chrome|google chrome|brave|microsoft edge|msedge|edge|firefox|mozilla firefox|opera|vivaldi|arc)\b/i;
+
+function isBrowserLike(win) {
+  const s = `${win?.title || ''} ${win?.process_name || win?.process || ''}`;
+  return BROWSER_RE.test(s);
+}
+
+function parseWindowListResult(str) {
+  try {
+    const parsed = JSON.parse(str);
+    if (Array.isArray(parsed)) return parsed;
+    if (Array.isArray(parsed?.windows)) return parsed.windows;
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+function getAllToolDeclarations() {
+  return [...mcp.functionDeclarations, ...MEMORY_TOOL_DECLARATIONS];
+}
 
 if (TEST_RESOLVER_IDX !== -1) {
   const queries = process.argv.slice(TEST_RESOLVER_IDX + 1);
@@ -441,29 +468,36 @@ function estimateTurnCostUsd(usage) {
   return cost;
 }
 
-const SYSTEM_INSTRUCTION = `You are a concise, fast, natural voice assistant controlling the user's Windows PC through the attached tools.
+function buildSystemInstruction(handoffSummary = '') {
+  const base = `You are a concise, intelligent, natural voice agent controlling the user's Windows PC through the attached tools.
 
 Style & voice:
-- ALWAYS listen, think, transcribe, and reply strictly in English (Latin script). Never switch to Hindi, Devanagari, or any other language unless the user explicitly asks you to.
+- ALWAYS listen, think, transcribe, and reply strictly in English (Latin script). Never switch to Hindi, Devanagari, or any other language unless the user explicitly asks.
 - Speak naturally and briefly — 1 to 2 short sentences suited for live voice, no markdown, no long lists unless asked.
-- Never claim an action succeeded unless the tool returned success. If something failed, say briefly what happened and the next best option.
+- Never claim an action succeeded unless the tool returned success.
 
-Workflow pipeline (follow strictly):
-1. Opening or switching to apps:
-   - Call app_launch once with the plain app name (e.g. "Telegram", "Antigravity", "Chrome", "VS Code"). The bridge automatically focuses already-open windows and resolves Start Menu shortcuts, Store/UWP apps, and web fallbacks.
-   - NEVER pass a person's name, chat title, or message subject (like "Laura chat") to app_launch. First open the messaging app itself, then search or click inside it.
-   - If app_launch fails, DO NOT retry with spelling variants ("telegram", "Telegram", "Telegram.exe"). Read the returned suggestions or tell the user the app wasn't found.
-2. Reading & clicking the screen (preserve tab continuity):
-   - Stay inside the user's current tab/app when exploring or searching — don't open a separate new tab unless they ask.
-   - When clicking a search box/field, typing, and pressing Enter, prefer gui_batch in strict order (click -> type_text -> key_press enter) rather than separate parallel calls.
-   - Prefer ui_inspect / ui_click with SHORT button/menu/tab keywords (never an entire browser tab title, and omit control_type unless you're sure it's a standard Windows UIA type like Button, Edit, ListItem, TabItem, Hyperlink, MenuItem).
-   - If ui_inspect returns an error or falls back to an attached screenshot, inspect the image directly and use mouse_action with coord_space "screenshot" instead of retrying ui_inspect.
-   - Use screen_capture anytime you need visual confirmation of what's on screen.
+Core agent workflow (Observe -> Plan -> Act -> Verify):
+1. Window & browser continuity (critical):
+   - When asked to return to an app or browser (e.g. "come back to Chrome"), call window_list and focus the EXISTING window with window_manage — never launch a fresh copy if one is already open.
+   - When you are already working in a browser, navigate URLs INSIDE that same active browser window (focus -> Ctrl+L -> type URL -> Enter) instead of calling app_launch on a URL (which Windows sends to the OS default browser and breaks continuity). The bridge also enforces this automatically when it knows your active browser.
+   - To open an app by name, call app_launch once with the plain app name. NEVER pass a person's name or chat title to app_launch — open the messaging app first, then search inside it.
+   - If app_launch cannot find an app, do NOT retry spelling variants. Decide if it is a web service you know and open its URL inside the current browser (or ask briefly).
+2. Closed-loop visual verification:
+   - Never click a sub-menu item (like "Switch account" or a dropdown option) before opening its parent menu and observing the fresh screenshot.
+   - Always treat pixel coordinates as matching the latest screen_capture (coord_space "screenshot").
+   - After clicking/typing via gui_batch, inspect the returned post-action screenshot before deciding the next step. If the screen did not change, DO NOT repeat the exact same click or re-type the same text — diagnose focus, window, or switch to keyboard navigation (Ctrl+F, Tab, Enter, Ctrl+L) or ui_inspect.
+   - Prefer ui_inspect / ui_click with SHORT labels (omit control_type unless you are sure it is a standard Windows UIA type like Button, Edit, ListItem, TabItem, Hyperlink, MenuItem).
 3. Multi-step efficiency:
-   - Combine independent read-only checks with batch_read (e.g. window_list + screen_info).
-   - For sensitive actions (shell commands, deleting files/folders, killing processes, sleep/lock/power), call the tool normally — the app automatically asks the user for confirmation. If denied, acknowledge briefly and move on.
-4. Keep replies grounded:
-   - After an action, report in one quick sentence what you actually did or saw.`;
+   - Use gui_batch for click -> type -> enter inside the current window/tab.
+   - Combine independent read-only checks with batch_read.
+   - For sensitive actions (shell commands, deleting files/folders, killing processes, sleep/lock/power), call the tool normally — the app asks the user for confirmation. If denied, acknowledge briefly and move on.
+4. Learning patterns across sessions:
+   - When you discover a reusable user preference, browser habit, app URL, or shortcut that works reliably, call memory_save concisely so future sessions remember it automatically. Never store passwords, API keys, tokens, or private message contents.`;
+
+  const memBlock = memory.formatForPrompt();
+  const handoffBlock = handoffSummary ? `\n\nActive session continuity handoff:\n${handoffSummary}` : '';
+  return `${base}${memBlock}${handoffBlock}`;
+}
 
 const app = express();
 app.disable('x-powered-by');
@@ -513,7 +547,8 @@ app.get('/api/status', (req, res) => {
     model: DEFAULT_MODEL,
     voice: DEFAULT_VOICE,
     voices: Array.from(ALLOWED_VOICES),
-    toolCount: mcp.functionDeclarations.length,
+    toolCount: getAllToolDeclarations().length,
+    memoryCount: memory.list().length,
     profile: MCP_PROFILE,
   });
 });
@@ -563,12 +598,72 @@ wss.on('connection', (ws) => {
   let liveSession = null;
   let closed = false;
   let sessionActive = false;
+  let currentVoice = DEFAULT_VOICE;
   let sessionUsage = { input: 0, output: 0, thoughts: 0, total: 0, turns: 0, estCostUsd: 0 };
+  let sessionScreenshots = 0;
+  let sessionToolCalls = 0;
+  let activeBrowser = null; // { handle, title, process }
+  let lastCaptureTs = 0;
+  let recentActions = []; // rolling concise summary for rollover handoff
+  let lastActionKey = '';
+  let repeatCount = 0;
   const pendingConfirms = new Map(); // confirmId -> { resolve, timer, tool }
+
+  function emitContextHealth() {
+    const needsRollover =
+      sessionScreenshots >= ROLLOVER_SCREENSHOT_THRESHOLD ||
+      sessionUsage.total >= ROLLOVER_TOKEN_THRESHOLD;
+    sendJson(ws, {
+      type: 'context_health',
+      screenshots: sessionScreenshots,
+      toolCalls: sessionToolCalls,
+      tokens: sessionUsage.total,
+      needsRollover,
+    });
+  }
+
+  function recordRecentAction(line) {
+    recentActions.push(line);
+    if (recentActions.length > 8) recentActions.shift();
+  }
+
+  function buildHandoffSummary() {
+    const lines = [];
+    if (activeBrowser?.title) {
+      lines.push(`- Active browser window: "${activeBrowser.title}" (handle ${activeBrowser.handle}). Stay inside this browser for URLs.`);
+    }
+    if (recentActions.length > 0) {
+      lines.push('- Recent completed steps:');
+      for (const a of recentActions) lines.push(`  * ${a}`);
+    }
+    return lines.join('\n');
+  }
+
+  function actionFingerprint(toolName, args) {
+    if (toolName === 'mouse_action') {
+      return `mouse:${args?.action}:${args?.x},${args?.y}`;
+    }
+    if (toolName === 'gui_batch' && Array.isArray(args?.actions) && args.actions.length > 0) {
+      const first = args.actions[0];
+      return `batch:${first?.type}:${first?.x ?? ''},${first?.y ?? ''}:${String(first?.name || first?.text || '').slice(0, 40)}`;
+    }
+    if (toolName === 'ui_click') {
+      return `uiclick:${args?.name || ''}`;
+    }
+    if (toolName === 'app_launch') {
+      return `launch:${String(args?.target || '').toLowerCase()}`;
+    }
+    return `${toolName}:${JSON.stringify(args || {}).slice(0, 80)}`;
+  }
 
   function resetUsage() {
     sessionUsage = { input: 0, output: 0, thoughts: 0, total: 0, turns: 0, estCostUsd: 0 };
+    sessionScreenshots = 0;
+    sessionToolCalls = 0;
+    lastActionKey = '';
+    repeatCount = 0;
     sendJson(ws, { type: 'usage', ...sessionUsage });
+    emitContextHealth();
   }
 
   function clearPendingConfirms(reason = 'Cancelled by user') {
@@ -645,13 +740,26 @@ wss.on('connection', (ws) => {
     }
   }
 
+  function rememberBrowserIfMatches(win) {
+    if (win && win.handle && isBrowserLike(win)) {
+      activeBrowser = {
+        handle: win.handle,
+        title: String(win.title || ''),
+        process: String(win.process_name || win.process || ''),
+      };
+    }
+  }
+
   async function forwardImages(images) {
     for (const img of images || []) {
+      sessionScreenshots += 1;
+      lastCaptureTs = Date.now();
       sendJson(ws, {
         type: 'screen_preview',
         mimeType: img.mimeType,
         data: img.data,
       });
+      emitContextHealth();
       if (liveSession && sessionActive) {
         try {
           await liveSession.sendRealtimeInput({
@@ -677,11 +785,103 @@ wss.on('connection', (ws) => {
   }
 
   async function executeWithSmartPipeline(toolName, args) {
-    // 1. Smart app_launch pipeline: focus already-open window -> resolve Start Menu / Store / web fallback -> retry once on miss.
+    // 0. Local self-learning memory tools (no MCP roundtrip).
+    if (toolName === 'memory_save') {
+      const saved = memory.save(args?.key, args?.note, args?.category);
+      return {
+        formatted: {
+          isError: !saved.ok,
+          response: saved.ok ? { result: `Saved pattern "${saved.saved.key}".` } : { error: saved.error },
+          images: [],
+        },
+        note: saved.ok ? `Learned: ${saved.saved.key}` : saved.error,
+      };
+    }
+    if (toolName === 'memory_delete') {
+      const res = memory.remove(args?.key);
+      return {
+        formatted: {
+          isError: !res.ok,
+          response: res.ok ? { result: `Deleted memory "${res.deleted}".` } : { error: res.error },
+          images: [],
+        },
+      };
+    }
+    if (toolName === 'memory_list') {
+      const items = memory.list();
+      return {
+        formatted: {
+          isError: false,
+          response: { result: items.length ? JSON.stringify(items) : 'No saved patterns yet.' },
+          images: [],
+        },
+      };
+    }
+
+    // 1. Cap screen_capture resolution universally to reduce token bloat & context drift.
+    if (toolName === 'screen_capture') {
+      const capArgs = { ...(args || {}) };
+      if (!capArgs.max_width || capArgs.max_width > MAX_CAPTURE_WIDTH) {
+        capArgs.max_width = MAX_CAPTURE_WIDTH;
+      }
+      const attempt = await callMcpSafe('screen_capture', capArgs);
+      return { formatted: attempt.formatted };
+    }
+
+    // 2. Smart app_launch pipeline:
+    //    (a) If target is an http(s) URL and the user already has an active browser, navigate INSIDE it via Ctrl+L.
+    //    (b) Otherwise focus an already-open window before launching.
+    //    (c) Otherwise resolve Start Menu / Store / web fallback.
     if (toolName === 'app_launch' && process.platform === 'win32') {
       const rawTarget = String(args?.target || '').trim();
       const hasExtraArgs = Boolean(args?.args || args?.cwd);
 
+      // (a) Keep URL navigation inside the user's active browser session instead of hijacking to OS default.
+      if (/^https?:\/\//i.test(rawTarget) && activeBrowser?.handle) {
+        const openWindows = await listOpenWindowsQuick();
+        const stillOpen = openWindows.find((w) => w.handle === activeBrowser.handle) ||
+          openWindows.find((w) => isBrowserLike(w) && activeBrowser.process &&
+            String(w.process_name || w.process || '').toLowerCase() === activeBrowser.process.toLowerCase());
+
+        if (stillOpen) {
+          rememberBrowserIfMatches(stillOpen);
+          let prevClip = null;
+          try {
+            const clipRead = await callMcpSafe('clipboard_get', {});
+            if (!clipRead.formatted.isError) prevClip = clipRead.formatted.response.result;
+          } catch {}
+          await callMcpSafe('clipboard_set', { text: rawTarget });
+          const nav = await callMcpSafe('gui_batch', {
+            actions: [
+              { type: 'key_combo', keys: ['ctrl', 'l'] },
+              { type: 'sleep', ms: 80 },
+              { type: 'key_combo', keys: ['ctrl', 'v'] },
+              { type: 'key_press', key: 'enter' },
+            ],
+            window_handle: stillOpen.handle,
+            capture_after: true,
+          });
+          if (prevClip != null) {
+            callMcpSafe('clipboard_set', { text: String(prevClip) }).catch(() => {});
+          }
+          if (!nav.formatted.isError) {
+            return {
+              formatted: {
+                isError: false,
+                response: {
+                  result: `Navigated to ${rawTarget} inside existing browser window "${stillOpen.title}" (kept your browser session instead of switching to OS default). Inspect the attached screenshot.`,
+                },
+                images: nav.formatted.images,
+              },
+              note: `Kept URL inside ${stillOpen.process_name || 'active browser'}`,
+            };
+          }
+        } else {
+          activeBrowser = null;
+        }
+      }
+
+      // (b) Focus existing window if already open
       if (rawTarget && !hasExtraArgs && !/^https?:/i.test(rawTarget)) {
         const openWindows = await listOpenWindowsQuick();
         const existingWin = findMatchingOpenWindow(openWindows, rawTarget);
@@ -691,6 +891,7 @@ wss.on('connection', (ws) => {
             action: 'focus',
           });
           if (!focused.formatted.isError) {
+            rememberBrowserIfMatches(existingWin);
             return {
               formatted: {
                 isError: false,
@@ -705,7 +906,7 @@ wss.on('connection', (ws) => {
         }
       }
 
-      // First try smart resolver before ShellExecuteW so Telegram/Antigravity/UWP work on attempt 1.
+      // (c) Resolve Start Menu / Store / web fallback
       let launchArgs = { ...args };
       let resolvedInfo = null;
       if (rawTarget) {
@@ -717,7 +918,6 @@ wss.on('connection', (ws) => {
 
       let attempt = await callMcpSafe('app_launch', launchArgs);
 
-      // If ShellExecuteW still failed with "file not found" and we didn't use a resolved target, refresh index once and retry.
       const errText = String(attempt.formatted.response.error || '');
       if (attempt.formatted.isError && /code 2|cannot find the file/i.test(errText) && rawTarget) {
         const refreshed = await appResolver.resolve(rawTarget, { forceRefresh: true });
@@ -727,7 +927,7 @@ wss.on('connection', (ws) => {
         } else if (!refreshed?.target) {
           const hint = refreshed?.suggestions?.length
             ? ` Closest installed apps: ${refreshed.suggestions.join(', ')}.`
-            : ' No matching installed app was found. Do not retry with spelling variations — if this is a contact or chat name, open the messaging app itself first.';
+            : ' No matching installed app found. If this is a web service, open its URL directly (or remember it with memory_save once it opens).';
           return {
             formatted: {
               isError: true,
@@ -738,28 +938,128 @@ wss.on('connection', (ws) => {
         }
       }
 
-      if (!attempt.formatted.isError && resolvedInfo && resolvedInfo.target !== rawTarget) {
-        return {
-          formatted: {
-            isError: false,
-            response: {
-              result: `Launched "${resolvedInfo.matchedName}" via ${resolvedInfo.source} (${resolvedInfo.target}).`,
+      if (!attempt.formatted.isError) {
+        // Track newly focused browser if we launched one.
+        if (/chrome|brave|edge|firefox|opera|vivaldi|arc/i.test(rawTarget)) {
+          setTimeout(async () => {
+            const wins = await listOpenWindowsQuick();
+            const match = findMatchingOpenWindow(wins, rawTarget);
+            rememberBrowserIfMatches(match);
+          }, 900);
+        }
+        if (resolvedInfo && resolvedInfo.target !== rawTarget) {
+          return {
+            formatted: {
+              isError: false,
+              response: {
+                result: `Launched "${resolvedInfo.matchedName}" via ${resolvedInfo.source} (${resolvedInfo.target}).`,
+              },
+              images: [],
             },
-            images: [],
-          },
-          note: `Resolved "${rawTarget}" → ${resolvedInfo.matchedName} (${resolvedInfo.source})`,
-        };
+            note: `Resolved "${rawTarget}" → ${resolvedInfo.matchedName} (${resolvedInfo.source})`,
+          };
+        }
       }
 
       return { formatted: attempt.formatted };
     }
 
-    // 2. Smart ui_inspect auto-recovery: if Windows UIA emits malformed JSON, capture a screenshot automatically.
+    // 3. Universal coordinate integrity for mouse_action clicks.
+    if (toolName === 'mouse_action') {
+      const mArgs = { ...(args || {}) };
+      if (!mArgs.coord_space && typeof mArgs.x === 'number' && typeof mArgs.y === 'number' && lastCaptureTs > 0) {
+        mArgs.coord_space = 'screenshot';
+      }
+      const attempt = await callMcpSafe('mouse_action', mArgs);
+      return { formatted: attempt.formatted };
+    }
+
+    // 4. Universal gui_batch enhancements:
+    //    - drop empty type_text steps
+    //    - paste long text (>28 chars) via clipboard Ctrl+V (restoring prior clipboard)
+    //    - default coord_space: "screenshot" when a recent screenshot exists
+    //    - auto-enable capture_after: true on click/type batches for closed-loop vision
+    if (toolName === 'gui_batch' && Array.isArray(args?.actions)) {
+      const cleaned = [];
+      let prevClip = null;
+      let usedPaste = false;
+      let hasStateAction = false;
+
+      for (const rawStep of args.actions) {
+        const step = { ...(rawStep || {}) };
+        const stype = String(step.type || '').toLowerCase();
+
+        if (stype === 'type_text') {
+          const txt = String(step.text ?? '');
+          if (!txt) continue; // drop empty type_text bug
+          hasStateAction = true;
+          if (txt.length > 28 && !txt.includes('\r')) {
+            if (prevClip === null) {
+              try {
+                const c = await callMcpSafe('clipboard_get', {});
+                if (!c.formatted.isError) prevClip = c.formatted.response.result;
+              } catch {}
+            }
+            const setRes = await callMcpSafe('clipboard_set', { text: txt });
+            if (!setRes.formatted.isError) {
+              usedPaste = true;
+              cleaned.push({ type: 'key_combo', keys: ['ctrl', 'v'] });
+              continue;
+            }
+          }
+          cleaned.push(step);
+          continue;
+        }
+
+        if (stype === 'click' || stype === 'double_click' || stype === 'right_click' || stype === 'ui_click') {
+          hasStateAction = true;
+          if (step.control_type) {
+            const matchCt = [...VALID_UIA_CONTROL_TYPES].find(
+              (v) => v.toLowerCase() === String(step.control_type).toLowerCase(),
+            );
+            if (matchCt) step.control_type = matchCt;
+            else delete step.control_type;
+          }
+        }
+        if (stype === 'key_press' || stype === 'key_combo') hasStateAction = true;
+        cleaned.push(step);
+      }
+
+      if (cleaned.length === 0) {
+        return {
+          formatted: { isError: true, response: { error: 'All gui_batch actions were empty.' }, images: [] },
+        };
+      }
+
+      const bArgs = {
+        ...args,
+        actions: cleaned,
+      };
+      if (!bArgs.coord_space && lastCaptureTs > 0 && cleaned.some((s) => typeof s.x === 'number' && typeof s.y === 'number')) {
+        bArgs.coord_space = 'screenshot';
+      }
+      if (bArgs.capture_after === undefined && hasStateAction) {
+        bArgs.capture_after = true;
+      }
+
+      const attempt = await callMcpSafe('gui_batch', bArgs);
+      if (usedPaste && prevClip != null) {
+        setTimeout(() => {
+          callMcpSafe('clipboard_set', { text: String(prevClip) }).catch(() => {});
+        }, 250);
+      }
+      return {
+        formatted: attempt.formatted,
+        note: usedPaste ? 'Fast clipboard paste + closed-loop verify' : undefined,
+      };
+    }
+
+    // 5. Smart ui_inspect auto-recovery: if Windows UIA emits malformed JSON, capture a screenshot automatically.
     if (toolName === 'ui_inspect') {
       const attempt = await callMcpSafe(toolName, args);
       const errText = String(attempt.formatted.response.error || '');
       if (attempt.formatted.isError && /parse UIA JSON/i.test(errText)) {
-        const capArgs = { max_width: 1280 };
+        const capArgs = { max_width: MAX_CAPTURE_WIDTH };
         if (args?.window_handle) capArgs.window_handle = args.window_handle;
         const cap = await callMcpSafe('screen_capture', capArgs);
         if (!cap.formatted.isError && cap.formatted.images.length > 0) {
@@ -778,9 +1078,32 @@ wss.on('connection', (ws) => {
       return { formatted: attempt.formatted };
     }
 
-    // 3. Smart window_manage hint: include actual open window titles on mismatch.
+    // 6. Smart window_manage:
+    //    - track active browser window when focusing/maximizing
+    //    - default missing handle/title on maximize/minimize/restore to foreground window (first visible window)
+    //    - include open window titles when no window matches
     if (toolName === 'window_manage') {
-      const attempt = await callMcpSafe(toolName, args);
+      const wArgs = { ...(args || {}) };
+      if (!wArgs.window_handle && !wArgs.handle && !wArgs.title_contains &&
+        ['maximize', 'minimize', 'restore'].includes(String(wArgs.action || '').toLowerCase())) {
+        const wins = await listOpenWindowsQuick();
+        if (wins[0]?.handle) {
+          wArgs.window_handle = wins[0].handle;
+        }
+      }
+      const attempt = await callMcpSafe('window_manage', wArgs);
+      if (!attempt.formatted.isError && ['focus', 'maximize', 'restore'].includes(String(wArgs.action || '').toLowerCase())) {
+        const wins = await listOpenWindowsQuick();
+        const target = wArgs.window_handle
+          ? wins.find((w) => w.handle === wArgs.window_handle)
+          : (wArgs.title_contains ? findMatchingOpenWindow(wins, wArgs.title_contains) : wins[0]);
+        if (target) rememberBrowserIfMatches(target);
+      }
+      if (!attempt.formatted.isError && String(wArgs.action || '').toLowerCase() === 'close' &&
+        activeBrowser && wArgs.title_contains &&
+        activeBrowser.title.toLowerCase().includes(String(wArgs.title_contains).toLowerCase())) {
+        activeBrowser = null;
+      }
       const errText = String(attempt.formatted.response.error || '');
       if (attempt.formatted.isError && /no window found/i.test(errText)) {
         const openWindows = await listOpenWindowsQuick();
@@ -803,7 +1126,7 @@ wss.on('connection', (ws) => {
       return { formatted: attempt.formatted };
     }
 
-    // 4. Sanitize hallucinated UIA control_type values (e.g. "StandardIconButton") so ui_click matches by name.
+    // 7. Sanitize hallucinated UIA control_type values (e.g. "StandardIconButton") so ui_click matches by name.
     if (toolName === 'ui_click' && args?.control_type) {
       const ct = String(args.control_type).trim();
       const matched = [...VALID_UIA_CONTROL_TYPES].find((v) => v.toLowerCase() === ct.toLowerCase());
@@ -867,7 +1190,20 @@ wss.on('connection', (ws) => {
     });
 
     try {
+      sessionToolCalls += 1;
+      const fp = actionFingerprint(toolName, args);
+      if (fp === lastActionKey) repeatCount += 1;
+      else { lastActionKey = fp; repeatCount = 1; }
+
       const { formatted, note } = await executeWithSmartPipeline(toolName, args);
+      recordRecentAction(`${toolName}(${truncate(JSON.stringify(args || {}), 80)}) -> ${formatted.isError ? 'err' : 'ok'}`);
+
+      // Inject loop-breaker coaching if the agent repeats the exact same call twice in a row.
+      if (repeatCount >= 2 && toolName !== 'screen_capture' && toolName !== 'window_list') {
+        const warning = ` [LOOP DETECTED x${repeatCount}: stop repeating this exact action — inspect the latest screenshot, check which window/tab is focused, or switch strategy (keyboard shortcut / Ctrl+F / Tab / ui_inspect).]`;
+        if (formatted.response.error) formatted.response.error += warning;
+        else formatted.response.result = `${formatted.response.result || 'ok'}${warning}`;
+      }
 
       sendJson(ws, {
         type: 'tool_event',
@@ -879,6 +1215,7 @@ wss.on('connection', (ws) => {
       });
 
       await forwardImages(formatted.images);
+      emitContextHealth();
 
       return {
         id: call.id,
@@ -912,12 +1249,19 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    const handoffSummary = opts.rollover ? buildHandoffSummary() : '';
+    if (!opts.rollover) {
+      recentActions = [];
+    }
+
     await stopLiveSession(false);
     resetUsage();
     sendJson(ws, { type: 'state', state: 'connecting' });
 
-    const voiceName = ALLOWED_VOICES.has(opts.voice) ? opts.voice : DEFAULT_VOICE;
+    const voiceName = ALLOWED_VOICES.has(opts.voice) ? opts.voice : currentVoice;
+    currentVoice = voiceName;
     const model = DEFAULT_MODEL;
+    const allTools = getAllToolDeclarations();
 
     try {
       await mcp.connect();
@@ -940,17 +1284,25 @@ wss.on('connection', (ws) => {
             },
           },
           systemInstruction: {
-            parts: [{ text: SYSTEM_INSTRUCTION }],
+            parts: [{ text: buildSystemInstruction(handoffSummary) }],
           },
           inputAudioTranscription: {},
           outputAudioTranscription: {},
-          tools: mcp.functionDeclarations.length > 0
-            ? [{ functionDeclarations: mcp.functionDeclarations }]
+          tools: allTools.length > 0
+            ? [{ functionDeclarations: allTools }]
             : undefined,
         },
         callbacks: {
           onopen: () => {
-            sendJson(ws, { type: 'state', state: 'listening', model, voice: voiceName, toolCount: mcp.functionDeclarations.length });
+            if (opts.rollover) {
+              sendJson(ws, {
+                type: 'tool_event',
+                tool: 'context_rollover',
+                status: 'done',
+                summary: 'Fresh context opened with active browser & recent actions preserved.',
+              });
+            }
+            sendJson(ws, { type: 'state', state: 'listening', model, voice: voiceName, toolCount: allTools.length });
           },
           onmessage: async (message) => {
             if (closed || !sessionActive) return;
@@ -995,6 +1347,7 @@ wss.on('connection', (ws) => {
               sessionUsage.turns += 1;
               sessionUsage.estCostUsd += estimateTurnCostUsd(u);
               sendJson(ws, { type: 'usage', ...sessionUsage });
+              emitContextHealth();
             }
 
             if (message.toolCall?.functionCalls?.length) {
@@ -1076,6 +1429,9 @@ wss.on('connection', (ws) => {
       case 'start':
         await startLiveSession(msg);
         break;
+      case 'rollover':
+        await startLiveSession({ voice: msg.voice || currentVoice, rollover: true });
+        break;
       case 'stop':
         await stopLiveSession(true);
         break;
@@ -1123,7 +1479,8 @@ wss.on('connection', (ws) => {
     apiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
     model: DEFAULT_MODEL,
     voice: DEFAULT_VOICE,
-    toolCount: mcp.functionDeclarations.length,
+    toolCount: getAllToolDeclarations().length,
+    memoryCount: memory.list().length,
   });
 });
 

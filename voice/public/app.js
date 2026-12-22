@@ -6,6 +6,7 @@ const els = {
   loginError: document.getElementById('loginError'),
   appScreen: document.getElementById('appScreen'),
   statusBadge: document.getElementById('statusBadge'),
+  freshBtn: document.getElementById('freshBtn'),
   clearTranscriptBtn: document.getElementById('clearTranscriptBtn'),
   themeBtn: document.getElementById('themeBtn'),
   themeIcon: document.getElementById('themeIcon'),
@@ -534,6 +535,14 @@ function connectWebSocket() {
       case 'usage':
         updateUsage(msg);
         break;
+      case 'context_health': {
+        if (!els.freshBtn) break;
+        const show = liveActive && (msg.screenshots >= 5 || msg.tokens >= 18000 || msg.needsRollover);
+        els.freshBtn.classList.toggle('hidden', !show);
+        els.freshBtn.classList.toggle('warn', Boolean(msg.needsRollover));
+        els.freshBtn.title = `Context: ${msg.screenshots} screenshots · ${formatTokens(msg.tokens)} tokens. Click to roll over to fresh context keeping continuity.`;
+        break;
+      }
       default:
         break;
     }
@@ -621,6 +630,14 @@ els.orbBtn.addEventListener('click', () => {
   if (liveActive) stopVoice();
   else startVoice();
 });
+
+if (els.freshBtn) {
+  els.freshBtn.addEventListener('click', () => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    els.freshBtn.classList.add('hidden');
+    ws.send(JSON.stringify({ type: 'rollover', voice: els.voiceSelect.value }));
+  });
+}
 
 els.stopBtn.addEventListener('click', stopVoice);
 

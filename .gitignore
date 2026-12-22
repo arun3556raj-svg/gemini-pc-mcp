@@ -17,6 +17,8 @@ config.yaml
 config.local.yaml
 .env
 voice/.env
+voice/memory.json
+voice/*.log
 voice/node_modules/
 *.jsonl
 state.json
