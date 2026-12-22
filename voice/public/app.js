@@ -443,12 +443,14 @@ async function startMicCapture() {
   captureWorklet = new AudioWorkletNode(captureCtx, 'pcm-capture-processor');
 
   captureWorklet.port.onmessage = (event) => {
-    const { pcm, rms } = event.data || {};
+    const { pcm, rms, streamEnd } = event.data || {};
     if (typeof rms === 'number' && !muted) {
       currentRms = Math.max(currentRms, rms);
     }
     if (pcm && !muted && ws && ws.readyState === WebSocket.OPEN && liveActive) {
       ws.send(pcm);
+    } else if (streamEnd && !muted && ws && ws.readyState === WebSocket.OPEN && liveActive) {
+      ws.send(JSON.stringify({ type: 'audio_end' }));
     }
   };
 

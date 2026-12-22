@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express from 'express';
 import { WebSocketServer } from 'ws';
-import { GoogleGenAI, Modality, MediaResolution, FunctionResponseScheduling } from '@google/genai';
+import { GoogleGenAI, Modality, MediaResolution, FunctionResponseScheduling, StartSensitivity, EndSensitivity } from '@google/genai';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { WindowsAppResolver, findMatchingOpenWindow } from './app-resolver.js';
@@ -33,7 +33,7 @@ const MAX_TOOL_TEXT_CHARS = 12_000;
 const MAX_CAPTURE_WIDTH = 1280;
 const ROLLOVER_SCREENSHOT_THRESHOLD = 12;
 const ROLLOVER_TOKEN_THRESHOLD = 38_000;
-const SILENCE_DURATION_MS = Number.parseInt(process.env.VOICE_SILENCE_MS || '280', 10);
+const SILENCE_DURATION_MS = Number.parseInt(process.env.VOICE_SILENCE_MS || '550', 10);
 
 const ALLOWED_VOICES = new Set(['Aoede', 'Puck', 'Charon', 'Kore', 'Fenrir', 'Leda', 'Orus', 'Zephyr']);
 const BROWSER_RE = /\b(chrome|google chrome|brave|microsoft edge|msedge|edge|firefox|mozilla firefox|opera|vivaldi|arc)\b/i;
@@ -352,9 +352,12 @@ if (CHECK_TOOLS_ONLY) {
 function buildSystemInstruction(handoffSummary = '') {
   const base = `You are a fast, sharp, autonomous voice agent controlling the user's Windows PC.
 
-Voice & speed:
+Voice & speed (ULTRA-CONCISE MODE):
 - ALWAYS listen, think, transcribe, and reply strictly in English (Latin script). Never switch to Hindi or Devanagari unless explicitly asked.
-- Call tools IMMEDIATELY without pre-action narration ("Okay, I'm going to..."). Act first, then report briefly in 1 short sentence.
+- STRICT BREVITY: reply in 1 short sentence — under 12 words whenever possible. Examples: "Opened Chrome." / "Scrolled down." / "Done, sent the message." / "CPU 18%, 5.2 GB RAM used."
+- NEVER write essays, paragraphs, bullet lists, or repeat the user's question unless they explicitly ask you to explain in detail.
+- If input audio is unclear, faint, or sounds like background noise / cough / unrelated room chatter, DO NOT guess words or act on it — stay quiet or simply say "Didn't catch that."
+- Call tools IMMEDIATELY without pre-action narration ("Okay, I'm going to..."). Act first, then report briefly.
 - Never claim an action succeeded unless the tool returned success.
 
 Tool pipeline (use strictly):
@@ -1119,6 +1122,9 @@ wss.on('connection', (ws) => {
           sessionResumption: isResume ? { handle: resumptionHandle } : {},
           realtimeInputConfig: {
             automaticActivityDetection: {
+              startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
+              endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
+              prefixPaddingMs: 250,
               silenceDurationMs: SILENCE_DURATION_MS,
             },
           },
@@ -1260,6 +1266,13 @@ wss.on('connection', (ws) => {
         break;
       case 'stop':
         await stopLiveSession(true, true);
+        break;
+      case 'audio_end':
+        if (liveSession && sessionActive) {
+          try {
+            await liveSession.sendRealtimeInput({ audioStreamEnd: true });
+          } catch {}
+        }
         break;
       case 'text': {
         const text = String(msg.text || '').trim();
