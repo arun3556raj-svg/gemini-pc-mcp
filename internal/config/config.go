@@ -92,12 +92,14 @@ type AuthConfig struct {
 type PolicyConfig struct {
 	Profile                string   `yaml:"profile"`
 	RateLimitPerMin        int      `yaml:"rate_limit_per_min"`
-	DefaultShellTimeoutSec int      `yaml:"default_shell_timeout_sec"`
-	MaxOutputBytes         int      `yaml:"max_output_bytes"`
-	DisabledTools          []string `yaml:"disabled_tools"`
-	AllowedPaths           []string `yaml:"allowed_paths"`
-	DeniedPaths            []string `yaml:"denied_paths"`
-	AuditLogPath           string   `yaml:"audit_log_path"`
+	DefaultShellTimeoutSec      int      `yaml:"default_shell_timeout_sec"`
+	MaxOutputBytes              int      `yaml:"max_output_bytes"`
+	DisabledTools               []string `yaml:"disabled_tools"`
+	AllowedPaths                []string `yaml:"allowed_paths"`
+	DeniedPaths                 []string `yaml:"denied_paths"`
+	ShellRestrictToAllowedPaths bool     `yaml:"shell_restrict_to_allowed_paths"`
+	ShellAllowlist              []string `yaml:"shell_allowlist"`
+	AuditLogPath                string   `yaml:"audit_log_path"`
 }
 
 // DataDir returns the platform-appropriate application data directory.
@@ -297,6 +299,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Policy.RateLimitPerMin < 0 {
 		return fmt.Errorf("invalid policy.rate_limit_per_min %d: must be >= 0", c.Policy.RateLimitPerMin)
+	}
+	if c.Policy.ShellRestrictToAllowedPaths && len(c.Policy.AllowedPaths) == 0 {
+		return errors.New("invalid policy: shell_restrict_to_allowed_paths requires at least one entry in allowed_paths")
 	}
 	switch c.UI.OverlayMode {
 	case "gui", "all":

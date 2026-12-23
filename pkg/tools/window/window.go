@@ -116,6 +116,9 @@ func registerAppLaunch(srv *mcp.Server, deps tools.Dependencies) {
 		if in.Target == "" {
 			return appLaunchOutput{}, errors.New("target is required")
 		}
+		if err := deps.Policy.CheckAppLaunch(in.Target, in.Args, in.WorkingDir); err != nil {
+			return appLaunchOutput{}, err
+		}
 		if err := deps.Platform.LaunchApp(ctx, in.Target, in.Args, in.WorkingDir); err != nil {
 			return appLaunchOutput{}, err
 		}

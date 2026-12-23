@@ -16,6 +16,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/Waddah0-0/gemini-pc-mcp/internal/platform"
+	"github.com/Waddah0-0/gemini-pc-mcp/internal/policy"
 	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
 )
 
@@ -65,10 +66,14 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 		if err := deps.Policy.CheckCommand(in.Command); err != nil {
 			return out, err
 		}
-		if in.Cwd != "" {
-			if err := deps.Policy.CheckPath(in.Cwd, false); err != nil {
-				return out, err
-			}
+		effectiveCwd, err := deps.Policy.CheckShellCwd(in.Cwd)
+		if err != nil {
+			return out, err
+		}
+
+		maxBytes := deps.Policy.Config().MaxOutputBytes
+		if deps.Policy.ShellStrictMode() {
+			return runStrictAllowlisted(ctx, deps, in, effectiveCwd, maxBytes)
 		}
 
 		timeoutSec := in.TimeoutSec
@@ -84,8 +89,8 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 
 		bin, args := resolveShell(in.Shell, in.Command)
 		cmd := exec.CommandContext(execCtx, bin, args...)
-		if in.Cwd != "" {
-			cmd.Dir = in.Cwd
+		if effectiveCwd != "" {
+			cmd.Dir = effectiveCwd
 		}
 		if len(in.Env) > 0 {
 			env := os.Environ()
@@ -100,7 +105,7 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 		cmd.Stderr = &stderrBuf
 
 		start := time.Now()
-		err := cmd.Run()
+		err = cmd.Run()
 		out.DurationMs = time.Since(start).Milliseconds()
 
 		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
@@ -115,7 +120,6 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 			}
 		}
 
-		maxBytes := deps.Policy.Config().MaxOutputBytes
 		stdoutStr, trunc1, log1 := truncateOutput(stdoutBuf.String(), maxBytes, "stdout")
 		stderrStr, trunc2, log2 := truncateOutput(stderrBuf.String(), maxBytes/2, "stderr")
 		out.Stdout = stdoutStr
@@ -129,6 +133,199 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 
 		return out, nil
 	})
+}
+
+var dangerousGitFlags = map[string]struct{}{
+	"-c":             {},
+	"-C":             {},
+	"--config-env":   {},
+	"--exec-path":    {},
+	"--git-dir":      {},
+	"--work-tree":    {},
+	"--upload-pack":  {},
+	"--receive-pack": {},
+	"--output":       {},
+	"--ext-diff":     {},
+	"--no-index":     {},
+}
+
+func runStrictAllowlisted(ctx context.Context, deps tools.Dependencies, in shellExecInput, effectiveCwd string, maxBytes int) (shellExecOutput, error) {
+	var out shellExecOutput
+	if req := strings.ToLower(strings.TrimSpace(in.Shell)); req != "" && req != "allowlist" {
+		return out, fmt.Errorf("%w: shell override %q blocked in strict allowlist mode", policy.ErrCmdDenied, in.Shell)
+	}
+	if len(in.Env) > 0 {
+		return out, fmt.Errorf("%w: env overrides blocked in strict allowlist mode", policy.ErrCmdDenied)
+	}
+	tokens, err := policy.SplitShellTokens(in.Command)
+	if err != nil {
+		return out, err
+	}
+	rule, ok := deps.Policy.MatchShellAllowlist(tokens)
+	if !ok {
+		return out, fmt.Errorf("%w: command not in policy.shell_allowlist", policy.ErrCmdDenied)
+	}
+	for _, arg := range tokens[1:] {
+		if err := deps.Policy.CheckShellArgPath(effectiveCwd, arg); err != nil {
+			return out, err
+		}
+	}
+
+	head := strings.ToLower(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(tokens[0], ".exe"), ".EXE"), ".cmd"))
+	start := time.Now()
+
+	// Safe native Go built-ins (never spawn cmd.exe / powershell.exe / sh).
+	switch head {
+	case "du", "topfiles", "recyclebin":
+		return runDiskBuiltin(ctx, deps, head, tokens, effectiveCwd, maxBytes, nil)
+	case "pwd":
+		if len(tokens) != 1 {
+			return out, fmt.Errorf("%w: pwd takes no arguments", policy.ErrCmdDenied)
+		}
+		out.Stdout = effectiveCwd + "\n"
+		out.DurationMs = time.Since(start).Milliseconds()
+		return out, nil
+	case "date":
+		if len(tokens) != 1 {
+			return out, fmt.Errorf("%w: date takes no arguments", policy.ErrCmdDenied)
+		}
+		out.Stdout = time.Now().Format(time.RFC3339) + "\n"
+		out.DurationMs = time.Since(start).Milliseconds()
+		return out, nil
+	case "echo":
+		out.Stdout = strings.Join(tokens[1:], " ") + "\n"
+		out.DurationMs = time.Since(start).Milliseconds()
+		return out, nil
+	case "ls", "dir":
+		target := effectiveCwd
+		if len(tokens) > 2 {
+			return out, fmt.Errorf("%w: %s accepts at most one path argument", policy.ErrCmdDenied, head)
+		}
+		if len(tokens) == 2 {
+			arg := tokens[1]
+			if !filepath.IsAbs(arg) {
+				target = filepath.Join(effectiveCwd, arg)
+			} else {
+				target = arg
+			}
+			if err := deps.Policy.CheckPath(target, false); err != nil {
+				return out, err
+			}
+		}
+		entries, readErr := os.ReadDir(target)
+		out.DurationMs = time.Since(start).Milliseconds()
+		if readErr != nil {
+			out.ExitCode = 1
+			out.Stderr = readErr.Error() + "\n"
+			return out, nil
+		}
+		var b strings.Builder
+		for _, e := range entries {
+			kind := "FILE"
+			if e.IsDir() {
+				kind = "DIR "
+			}
+			info, infoErr := e.Info()
+			size := int64(0)
+			if infoErr == nil {
+				size = info.Size()
+			}
+			fmt.Fprintf(&b, "%s %10d  %s\n", kind, size, e.Name())
+		}
+		out.Stdout, out.Truncated, out.FullOutputLog = truncateOutput(b.String(), maxBytes, "stdout")
+		return out, nil
+	case "cat", "type":
+		if len(tokens) < 2 {
+			return out, fmt.Errorf("%w: %s requires a file path inside allowed_paths", policy.ErrCmdDenied, head)
+		}
+		var b strings.Builder
+		for _, arg := range tokens[1:] {
+			target := arg
+			if !filepath.IsAbs(arg) {
+				target = filepath.Join(effectiveCwd, arg)
+			}
+			if err := deps.Policy.CheckPath(target, false); err != nil {
+				return out, err
+			}
+			data, readErr := os.ReadFile(target)
+			if readErr != nil {
+				out.ExitCode = 1
+				out.Stderr += readErr.Error() + "\n"
+				continue
+			}
+			b.Write(data)
+		}
+		out.DurationMs = time.Since(start).Milliseconds()
+		out.Stdout, out.Truncated, out.FullOutputLog = truncateOutput(b.String(), maxBytes, "stdout")
+		return out, nil
+	}
+
+	// External allowlisted commands execute directly (NO shell wrapper).
+	switch head {
+	case "git":
+		for _, arg := range tokens[1:] {
+			flag := arg
+			if idx := strings.IndexByte(arg, '='); idx >= 0 {
+				flag = arg[:idx]
+			}
+			if _, bad := dangerousGitFlags[flag]; bad {
+				return out, fmt.Errorf("%w: git flag %q blocked in strict allowlist mode", policy.ErrCmdDenied, flag)
+			}
+		}
+	case "go", "node", "python", "python3", "npm":
+		// Exact token match only for version/info rules so e.g. "node --version -e ..." cannot run code.
+		if len(tokens) != len(rule) {
+			return out, fmt.Errorf("%w: extra arguments blocked for %q in strict allowlist mode", policy.ErrCmdDenied, strings.Join(rule, " "))
+		}
+	}
+
+	binPath, lookErr := exec.LookPath(tokens[0])
+	if lookErr != nil {
+		return out, fmt.Errorf("allowlisted command %q not found: %w", tokens[0], lookErr)
+	}
+
+	timeoutSec := in.TimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = deps.Policy.Config().DefaultShellTimeoutSec
+	}
+	if timeoutSec > 60 {
+		timeoutSec = 60
+	}
+	execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(execCtx, binPath, tokens[1:]...)
+	cmd.Dir = effectiveCwd
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+
+	runErr := cmd.Run()
+	out.DurationMs = time.Since(start).Milliseconds()
+	if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+		out.TimedOut = true
+		out.ExitCode = -1
+	} else if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			out.ExitCode = exitErr.ExitCode()
+		} else {
+			return out, fmt.Errorf("failed to execute %q: %w", binPath, runErr)
+		}
+	}
+
+	stdoutStr, trunc1, log1 := truncateOutput(stdoutBuf.String(), maxBytes, "stdout")
+	stderrStr, trunc2, log2 := truncateOutput(stderrBuf.String(), maxBytes/2, "stderr")
+	out.Stdout = stdoutStr
+	out.Stderr = stderrStr
+	out.Truncated = trunc1 || trunc2
+	if log1 != "" {
+		out.FullOutputLog = log1
+	} else if log2 != "" {
+		out.FullOutputLog = log2
+	}
+	return out, nil
 }
 
 // lookPwsh caches the PowerShell 7 lookup so repeat shell_exec calls avoid repeated PATH scans.

@@ -41,9 +41,10 @@ type Engine struct {
 	cfg           config.PolicyConfig
 	paused        atomic.Bool
 	disabledTools map[string]struct{}
-	allowedPaths  []string
-	deniedPaths   []string
-	balancedDeny  []*regexp.Regexp
+	allowedPaths   []string
+	deniedPaths    []string
+	shellAllowlist [][]string
+	balancedDeny   []*regexp.Regexp
 
 	rateMu      sync.Mutex
 	rateTokens  float64
@@ -76,6 +77,15 @@ func New(cfg config.PolicyConfig) (*Engine, error) {
 	for _, p := range cfg.DeniedPaths {
 		if abs, err := normalizePath(p); err == nil {
 			e.deniedPaths = append(e.deniedPaths, abs)
+		}
+	}
+	for _, entry := range cfg.ShellAllowlist {
+		if toks, err := SplitShellTokens(entry); err == nil && len(toks) > 0 {
+			toks[0] = normalizeExeToken(toks[0])
+			for i := 1; i < len(toks); i++ {
+				toks[i] = strings.ToLower(toks[i])
+			}
+			e.shellAllowlist = append(e.shellAllowlist, toks)
 		}
 	}
 
@@ -213,6 +223,272 @@ func (e *Engine) CheckPath(target string, write bool) error {
 	return nil
 }
 
+// ShellStrictMode reports whether shell_exec must run in strict allowlist / no-shell mode.
+func (e *Engine) ShellStrictMode() bool {
+	return e.cfg.ShellRestrictToAllowedPaths || len(e.cfg.ShellAllowlist) > 0
+}
+
+// CheckShellCwd returns the validated working directory for shell_exec.
+// In strict mode, omitting cwd defaults to allowed_paths[0], and any path outside
+// allowed_paths or inside denied_paths is rejected.
+func (e *Engine) CheckShellCwd(cwd string) (string, error) {
+	if e.paused.Load() {
+		return "", ErrPaused
+	}
+	effective := strings.TrimSpace(cwd)
+	if effective == "" {
+		if e.cfg.ShellRestrictToAllowedPaths {
+			if len(e.cfg.AllowedPaths) == 0 {
+				return "", fmt.Errorf("%w: shell_restrict_to_allowed_paths requires allowed_paths", ErrPathDenied)
+			}
+			effective = e.cfg.AllowedPaths[0]
+		} else {
+			return "", nil
+		}
+	}
+	if err := e.CheckPath(effective, false); err != nil {
+		return "", err
+	}
+	return filepath.Clean(effective), nil
+}
+
+// IsPathDenied reports whether target falls inside any configured denied_paths entry.
+// Used by read-only metadata scanners (du/topfiles) to skip sensitive directories
+// without widening allowed_paths for fs_read/fs_write.
+func (e *Engine) IsPathDenied(target string) bool {
+	norm, err := normalizePath(target)
+	if err != nil {
+		return true
+	}
+	for _, denied := range e.deniedPaths {
+		if pathHasPrefix(norm, denied) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsPathDeniedFast performs a zero-syscall prefix check against normalized denied_paths.
+// Callers must verify the root via IsPathDenied and skip symlinks/reparse points during traversal.
+func (e *Engine) IsPathDeniedFast(target string) bool {
+	if len(e.deniedPaths) == 0 {
+		return false
+	}
+	clean := filepath.Clean(target)
+	if runtime.GOOS == "windows" {
+		clean = strings.ToLower(clean)
+	}
+	for _, denied := range e.deniedPaths {
+		if pathHasPrefix(clean, denied) {
+			return true
+		}
+	}
+	return false
+}
+
+var blockedAppLaunchNames = map[string]struct{}{
+	"powershell":      {},
+	"powershell_ise":  {},
+	"pwsh":            {},
+	"cmd":             {},
+	"conhost":         {},
+	"wt":              {},
+	"windowsterminal": {},
+	"wscript":         {},
+	"cscript":         {},
+	"mshta":           {},
+	"rundll32":        {},
+	"regedit":         {},
+	"reg":             {},
+	"sc":              {},
+	"net":             {},
+	"netsh":           {},
+	"certutil":        {},
+	"bitsadmin":       {},
+	"wsl":             {},
+	"bash":            {},
+	"sh":              {},
+	"zsh":             {},
+	"diskpart":        {},
+	"bcdedit":         {},
+	"shutdown":        {},
+	"logoff":          {},
+	"taskkill":        {},
+	"msiexec":         {},
+	"forfiles":        {},
+	"pcalua":          {},
+}
+
+var blockedAppLaunchExts = map[string]struct{}{
+	".ps1": {}, ".psm1": {}, ".psd1": {},
+	".bat": {}, ".cmd": {}, ".vbs": {},
+	".vbe": {}, ".js": {}, ".jse": {},
+	".wsf": {}, ".wsh": {}, ".hta": {},
+	".reg": {}, ".scr": {}, ".pif": {},
+}
+
+// CheckAppLaunch blocks shell/script/LOLBin executables and denied paths in strict mode
+// so app_launch cannot bypass the shell_exec allowlist.
+func (e *Engine) CheckAppLaunch(target, args, workingDir string) error {
+	if e.paused.Load() {
+		return ErrPaused
+	}
+	if !e.ShellStrictMode() {
+		return nil
+	}
+	trimmed := strings.TrimSpace(strings.Trim(target, `"`))
+	if trimmed == "" {
+		return errors.New("target is required")
+	}
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		base := strings.ToLower(filepath.Base(trimmed))
+		ext := filepath.Ext(base)
+		if _, badExt := blockedAppLaunchExts[ext]; badExt {
+			return fmt.Errorf("%w: launching script extension %q is blocked in strict mode", ErrCmdDenied, ext)
+		}
+		stem := strings.TrimSuffix(base, ext)
+		if _, bad := blockedAppLaunchNames[stem]; bad {
+			return fmt.Errorf("%w: launching %q is blocked in strict mode (prevents bypassing shell_exec allowlist)", ErrCmdDenied, base)
+		}
+		if strings.ContainsAny(trimmed, `/\:`) && e.IsPathDenied(trimmed) {
+			return fmt.Errorf("%w: %s is in denied_paths", ErrPathDenied, target)
+		}
+	}
+	if strings.TrimSpace(workingDir) != "" && e.IsPathDenied(workingDir) {
+		return fmt.Errorf("%w: working_dir %s is in denied_paths", ErrPathDenied, workingDir)
+	}
+	return nil
+}
+
+// CheckShellArgPath blocks path-like arguments that escape allowed_paths or touch denied_paths.
+func (e *Engine) CheckShellArgPath(cwd, arg string) error {
+	if strings.Contains(arg, "~") || strings.Contains(arg, "%") || strings.HasPrefix(arg, `\\`) {
+		return fmt.Errorf("%w: disallowed path token %q", ErrPathDenied, arg)
+	}
+	// Check value side of --flag=value arguments as well.
+	checkVal := arg
+	if strings.HasPrefix(arg, "-") {
+		if idx := strings.IndexByte(arg, '='); idx >= 0 {
+			checkVal = arg[idx+1:]
+		} else {
+			return nil
+		}
+	}
+	if checkVal == "" {
+		return nil
+	}
+	looksLikePath := checkVal == "." || checkVal == ".." ||
+		strings.Contains(checkVal, "..") ||
+		strings.ContainsAny(checkVal, `/\:`) ||
+		strings.HasPrefix(checkVal, ".")
+	if !looksLikePath {
+		// Also verify relative file names when cwd is provided and target exists.
+		if cwd != "" {
+			candidate := filepath.Join(cwd, checkVal)
+			if _, err := os.Lstat(candidate); err == nil {
+				return e.CheckPath(candidate, false)
+			}
+		}
+		return nil
+	}
+	target := checkVal
+	if !filepath.IsAbs(checkVal) && cwd != "" {
+		target = filepath.Join(cwd, checkVal)
+	}
+	return e.CheckPath(target, false)
+}
+
+// MatchShellAllowlist reports whether parsed command tokens match a configured allowlist prefix.
+func (e *Engine) MatchShellAllowlist(tokens []string) ([]string, bool) {
+	if len(tokens) == 0 || len(e.shellAllowlist) == 0 {
+		return nil, false
+	}
+	head := normalizeExeToken(tokens[0])
+	if strings.ContainsAny(head, `/\`) {
+		return nil, false
+	}
+	for _, rule := range e.shellAllowlist {
+		if len(tokens) < len(rule) {
+			continue
+		}
+		if head != rule[0] {
+			continue
+		}
+		ok := true
+		for i := 1; i < len(rule); i++ {
+			if strings.ToLower(tokens[i]) != rule[i] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return rule, true
+		}
+	}
+	return nil, false
+}
+
+// SplitShellTokens splits a command line into literal argv tokens while rejecting
+// all shell metacharacters, expansion tokens, newlines, and unclosed quotes.
+func SplitShellTokens(cmd string) ([]string, error) {
+	if strings.TrimSpace(cmd) == "" {
+		return nil, errors.New("command is required")
+	}
+	for _, r := range cmd {
+		switch r {
+		case ';', '|', '&', '<', '>', '`', '$', '\r', '\n', '\x00':
+			return nil, fmt.Errorf("%w: forbidden shell metacharacter %q", ErrCmdDenied, r)
+		}
+	}
+	var tokens []string
+	var cur strings.Builder
+	inQuote := rune(0)
+	tokenStarted := false
+	for _, r := range cmd {
+		if inQuote != 0 {
+			if r == inQuote {
+				inQuote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+			continue
+		}
+		switch r {
+		case '"', '\'':
+			inQuote = r
+			tokenStarted = true
+		case ' ', '\t':
+			if tokenStarted {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+				tokenStarted = false
+			}
+		default:
+			cur.WriteRune(r)
+			tokenStarted = true
+		}
+	}
+	if inQuote != 0 {
+		return nil, fmt.Errorf("%w: unclosed quote in command", ErrCmdDenied)
+	}
+	if tokenStarted {
+		tokens = append(tokens, cur.String())
+	}
+	if len(tokens) == 0 {
+		return nil, errors.New("command is required")
+	}
+	return tokens, nil
+}
+
+func normalizeExeToken(tok string) string {
+	s := strings.ToLower(strings.TrimSpace(tok))
+	s = strings.TrimSuffix(s, ".exe")
+	s = strings.TrimSuffix(s, ".cmd")
+	s = strings.TrimSuffix(s, ".bat")
+	return s
+}
+
 // CheckCommand validates a shell command against profile safety rules.
 func (e *Engine) CheckCommand(cmd string) error {
 	if e.paused.Load() {
@@ -220,6 +496,16 @@ func (e *Engine) CheckCommand(cmd string) error {
 	}
 	if e.cfg.Profile == config.ProfileReadOnly {
 		return fmt.Errorf("%w: shell execution disabled in readonly profile", ErrToolDenied)
+	}
+	if e.ShellStrictMode() {
+		tokens, err := SplitShellTokens(cmd)
+		if err != nil {
+			return err
+		}
+		if _, ok := e.MatchShellAllowlist(tokens); !ok {
+			return fmt.Errorf("%w: command not in policy.shell_allowlist (%s)", ErrCmdDenied, strings.Join(e.cfg.ShellAllowlist, ", "))
+		}
+		return nil
 	}
 	for _, rx := range e.balancedDeny {
 		if rx.MatchString(cmd) {

@@ -113,6 +113,51 @@ func TestCheckPathResolvesSymlinkEscapes(t *testing.T) {
 	}
 }
 
+func TestCheckAppLaunchBlocksShellAndScriptsInStrictMode(t *testing.T) {
+	dir := t.TempDir()
+	denied := filepath.Join(dir, "ssh")
+	eng, err := New(config.PolicyConfig{
+		Profile:                     config.ProfileBalanced,
+		AllowedPaths:                []string{dir},
+		DeniedPaths:                 []string{denied},
+		ShellRestrictToAllowedPaths: true,
+		ShellAllowlist:              []string{"pwd"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := []string{
+		"powershell",
+		"powershell.exe",
+		`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+		"cmd.exe",
+		"pwsh",
+		"wscript.exe",
+		"mshta",
+		"rundll32",
+		"regedit",
+		`C:\foo\evil.ps1`,
+		`C:\foo\run.bat`,
+		filepath.Join(denied, "id_rsa"),
+	}
+	for _, target := range blocked {
+		if err := eng.CheckAppLaunch(target, "", ""); err == nil {
+			t.Fatalf("expected app_launch(%q) to be blocked in strict mode", target)
+		}
+	}
+	allowed := []string{
+		"notepad.exe",
+		"calc",
+		`C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Google Chrome.lnk`,
+		"https://github.com",
+	}
+	for _, target := range allowed {
+		if err := eng.CheckAppLaunch(target, "", ""); err != nil {
+			t.Fatalf("expected app_launch(%q) allowed, got %v", target, err)
+		}
+	}
+}
+
 func TestNormalizePathRejectsDanglingSymlinks(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("Linux-specific dangling symlink behavior")
